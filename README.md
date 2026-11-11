@@ -132,4 +132,4 @@ A kittiwake is a small seabird, a relative of the terns, and its name happens to
 
 ## Licence
 
-Kittiwake will be released under the [GNU Affero General Public License v3.0](https://www.gnu.org/licenses/agpl-3.0.html). The licence file is added with the first code.
+Kittiwake is licensed under the GNU Affero General Public License v3.0. See [LICENSE](LICENSE) for the full text.
