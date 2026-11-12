@@ -1,0 +1,25 @@
+# Example configuration for Kittiwake.
+#
+# Copy this to kittiwake.toml and adjust it. Secrets never go in this file:
+# each one is read from a file of its own or from an environment variable.
+
+[[account]]
+# A short label for logs: a-z, 0-9, hyphen and underscore.
+name = "personal"
+
+# The IMAP server as host:port. Kittiwake speaks TLS from the first byte,
+# which is normally port 993. STARTTLS on port 143 is not supported.
+imap = "imap.example.org:993"
+
+username = "me@example.org"
+
+# Where the password is kept. Set exactly one of the two.
+# The file holds the password alone on one line; keep it private (chmod 600).
+# A relative path is taken from the folder this file is in.
+# Use an app-specific password where your provider offers one.
+password_file = "/etc/kittiwake/personal.pass"
+# password_env = "KITTIWAKE_PERSONAL_PASSWORD"
+
+# Folders to watch. Each one holds its own connection to the server.
+# The inbox alone is the default.
+watch = ["INBOX"]

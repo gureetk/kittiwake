@@ -1,0 +1,28 @@
+# Local configuration and secrets. Only *.example.toml belongs in the
+# repository; a real configuration names your mail server and account.
+/kittiwake.toml
+*.local.toml
+*.pass
+*.key
+*.token
+*.wake-url
+.env
+.env.*
+/secrets/
+
+# Local data
+/data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Build and test output
+/kittiwake
+/kittiwake.exe
+/bin/
+/dist/
+*.test
+*.out
+coverage.*

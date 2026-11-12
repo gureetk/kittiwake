@@ -8,7 +8,7 @@
 <p align="center">An IMAP to JMAP bridge with push, no Google required.</p>
 
 > [!WARNING]
-> Kittiwake is in early development. Nothing described here is usable yet. This README describes what is being built, and the [roadmap](#roadmap) shows what exists.
+> Kittiwake is in early development. So far it can watch a mailbox and log the mail that arrives; it does not send push notifications yet. This README describes what is being built, and the [roadmap](#roadmap) shows what exists.
 
 ## What it is
 
@@ -66,7 +66,7 @@ Wake and Notify need only the first two parts, and open no listening port.
 
 ## Roadmap
 
-- [ ] **1. Core watcher.** Config loading, IMAP login, IDLE with keepalive and reconnect.
+- [x] **1. Core watcher.** Config loading, IMAP login, IDLE with keepalive and reconnect.
 - [ ] **2. Wake mode.** Push sender with a host allowlist; wake signals.
 - [ ] **3. Notify mode.** ntfy notifications with three levels of detail.
 - [ ] **4. JMAP: read.** Session, folders, message lists and bodies, attachments.
@@ -77,9 +77,57 @@ Wake and Notify need only the first two parts, and open no listening port.
 
 Planned after that: several accounts under one instance, sign-in through an OpenID Connect provider, and VAPID for push services that require it.
 
+## Trying it
+
+What exists so far is the watcher. Kittiwake logs in to your mailbox, waits for mail, and writes a log line for each new message. It opens folders read-only and changes nothing in the mailbox.
+
+You need [Go](https://go.dev/dl/) 1.26 or newer.
+
+```sh
+git clone https://github.com/gureetk/kittiwake.git
+cd kittiwake
+go build ./cmd/kittiwake
+cp kittiwake.example.toml kittiwake.toml
+```
+
+In `kittiwake.toml`, fill in your mail server and username, and set `password_file = "personal.pass"`. Then create that file next to it, readable only by you, and put the mailbox password in it, alone on one line:
+
+```sh
+touch personal.pass && chmod 600 personal.pass
+```
+
+Start it, and stop it again with Ctrl-C:
+
+```sh
+./kittiwake -config kittiwake.toml
+```
+
+It reports the connection and then each new message, by number only. Timestamps are left out here:
+
+```text
+level=INFO msg="kittiwake started" version=… folders=1
+level=INFO msg=watching account=personal folder=INBOX messages=42 capabilities="IDLE IMAP4rev1 ..."
+level=INFO msg="new mail" account=personal folder=INBOX count=1 first_uid=4321 last_uid=4321
+```
+
+Logs name accounts, folders and message numbers, and never contain mail content, addresses or passwords. `-log-level debug` adds more detail, including the server's own wording when it turns a request down, which is the one place text from outside Kittiwake appears.
+
 ## Configuration
 
-Configuration will be a single TOML file. This is a sketch of the intended shape and will change before the first release.
+Configuration is a single TOML file. [`kittiwake.example.toml`](kittiwake.example.toml) is a starting point. These settings exist today, each inside an `[[account]]` block:
+
+| Setting | Meaning |
+| --- | --- |
+| `name` | A label for the account in logs |
+| `imap` | The IMAP server as `host:port`. Kittiwake speaks TLS from the first byte, which is normally port 993; STARTTLS is not supported |
+| `username` | The login name for the mailbox |
+| `password_file` | A file holding the password alone on one line. A relative path is taken from the folder the configuration file is in |
+| `password_env` | The name of an environment variable holding the password, as an alternative to `password_file` |
+| `watch` | The folders to watch. Defaults to the inbox. Each folder holds one connection to the server |
+
+Secrets are read from files or environment variables, never written in the config itself. A setting Kittiwake does not recognise is an error, so a typing mistake cannot pass unnoticed. One account is supported for now.
+
+The three modes will add settings of their own. This sketch shows the intended shape, which will change before the first release:
 
 ```toml
 [push]
@@ -108,8 +156,6 @@ watch = ["INBOX"]
   listen = "192.0.2.10:8080"
   public_url = "https://kittiwake.example.org"
 ```
-
-Secrets are read from files or environment variables, never written in the config itself.
 
 ## Security
 
