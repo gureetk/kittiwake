@@ -17,15 +17,26 @@ import (
 	"strings"
 
 	"github.com/BurntSushi/toml"
+
+	"github.com/gureetk/kittiwake/internal/push"
 )
 
-// maxSecretSize bounds how much of a secret file is read. A password is a
-// few dozen bytes; anything much larger is the wrong file.
+// maxSecretSize bounds how much of a secret file is read. A password or a
+// push address is short; anything much larger is the wrong file.
 const maxSecretSize = 4096
 
 // Config is the content of the configuration file.
 type Config struct {
+	Push     Push      `toml:"push"`
 	Accounts []Account `toml:"account"`
+}
+
+// Push holds what all outgoing push messages have in common.
+type Push struct {
+	// AllowedHosts lists the hosts Kittiwake may post push messages to, as
+	// a name or address with an optional port. Anything else is refused, so
+	// with nothing listed no push message leaves at all.
+	AllowedHosts []string `toml:"allowed_hosts"`
 }
 
 // Account describes one mailbox to watch.
@@ -50,6 +61,31 @@ type Account struct {
 	// Watch lists the folders to watch. Each one holds its own connection
 	// to the server. It defaults to the inbox.
 	Watch []string `toml:"watch"`
+
+	// Wake configures wake signals. It is nil when the account has no
+	// [account.wake] section.
+	Wake *Wake `toml:"wake"`
+}
+
+// Wake configures wake signals for an account: a push with no content, sent
+// to an address a mail app has handed out, that makes the app check for
+// mail.
+type Wake struct {
+	// Enabled switches the mode off when false. A section without it
+	// counts as switched on.
+	Enabled *bool `toml:"enabled"`
+
+	// URLFile and URLEnv say where the address is kept: a file holding it
+	// alone on one line, or an environment variable. Exactly one of them
+	// must be set. The address is a secret, because anyone who has it can
+	// make the app check for mail.
+	URLFile string `toml:"url_file"`
+	URLEnv  string `toml:"url_env"`
+}
+
+// WakeEnabled reports whether wake signals are switched on for the account.
+func (a Account) WakeEnabled() bool {
+	return a.Wake != nil && (a.Wake.Enabled == nil || *a.Wake.Enabled)
 }
 
 var (
@@ -57,10 +93,10 @@ var (
 	envNameRE     = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 )
 
-// Load reads and checks the configuration file at path. A relative
-// password_file is taken from the directory the configuration file is in,
-// so that the pair can be moved together and does not depend on where the
-// program was started.
+// Load reads and checks the configuration file at path. A relative path to
+// a secret is taken from the directory the configuration file is in, so that
+// they can be moved together and do not depend on where the program was
+// started.
 func Load(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -70,10 +106,16 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
+	beside := func(file *string) {
+		if *file != "" && !filepath.IsAbs(*file) {
+			*file = filepath.Join(filepath.Dir(path), *file)
+		}
+	}
 	for i := range cfg.Accounts {
 		acct := &cfg.Accounts[i]
-		if acct.PasswordFile != "" && !filepath.IsAbs(acct.PasswordFile) {
-			acct.PasswordFile = filepath.Join(filepath.Dir(path), acct.PasswordFile)
+		beside(&acct.PasswordFile)
+		if acct.Wake != nil {
+			beside(&acct.Wake.URLFile)
 		}
 	}
 	return cfg, nil
@@ -117,6 +159,11 @@ func (c *Config) check() error {
 	}
 
 	var errs []error
+	for _, host := range c.Push.AllowedHosts {
+		if _, err := push.ParseHost(host); err != nil {
+			errs = append(errs, fmt.Errorf("push: allowed_hosts: %w", err))
+		}
+	}
 	if len(c.Accounts) > 1 {
 		errs = append(errs, errors.New("only one [[account]] is supported for now"))
 	}
@@ -180,13 +227,13 @@ func (a *Account) check() []error {
 		errs = append(errs, errors.New("username contains a control character"))
 	}
 
-	switch {
-	case a.PasswordFile == "" && a.PasswordEnv == "":
-		errs = append(errs, errors.New("one of password_file or password_env is required"))
-	case a.PasswordFile != "" && a.PasswordEnv != "":
-		errs = append(errs, errors.New("set only one of password_file and password_env"))
-	case a.PasswordEnv != "" && !envNameRE.MatchString(a.PasswordEnv):
-		errs = append(errs, errors.New("password_env is not a valid environment variable name"))
+	if err := checkSecretSource("password", a.PasswordFile, a.PasswordEnv); err != nil {
+		errs = append(errs, err)
+	}
+	if a.WakeEnabled() {
+		if err := checkSecretSource("url", a.Wake.URLFile, a.Wake.URLEnv); err != nil {
+			errs = append(errs, fmt.Errorf("wake: %w", err))
+		}
 	}
 
 	if a.Watch == nil {
@@ -214,6 +261,20 @@ func (a *Account) check() []error {
 	}
 
 	return errs
+}
+
+// checkSecretSource checks the pair of settings that say where a secret is
+// kept, named <name>_file and <name>_env.
+func checkSecretSource(name, file, env string) error {
+	switch {
+	case file == "" && env == "":
+		return fmt.Errorf("one of %s_file or %s_env is required", name, name)
+	case file != "" && env != "":
+		return fmt.Errorf("set only one of %s_file and %s_env", name, name)
+	case env != "" && !envNameRE.MatchString(env):
+		return fmt.Errorf("%s_env is not a valid environment variable name", name)
+	}
+	return nil
 }
 
 func checkHostPort(addr string) error {
@@ -244,14 +305,27 @@ func hasControlChar(s string) bool {
 //
 // Errors name the source but never contain any part of the secret.
 func (a Account) Password() (string, error) {
-	if a.PasswordEnv != "" {
-		value := os.Getenv(a.PasswordEnv)
+	return readSecret(a.PasswordFile, a.PasswordEnv)
+}
+
+// Address returns the address wake signals are posted to, reading it from
+// its source on every call like a password. It is a secret too, and errors
+// never contain any part of it.
+func (w Wake) Address() (string, error) {
+	return readSecret(w.URLFile, w.URLEnv)
+}
+
+// readSecret reads a secret from an environment variable if one is named,
+// and from a file otherwise.
+func readSecret(file, env string) (string, error) {
+	if env != "" {
+		value := os.Getenv(env)
 		if value == "" {
-			return "", fmt.Errorf("environment variable %s is not set", a.PasswordEnv)
+			return "", fmt.Errorf("environment variable %s is not set", env)
 		}
 		return value, nil
 	}
-	return readSecretFile(a.PasswordFile)
+	return readSecretFile(file)
 }
 
 // readSecretFile reads a secret kept alone in a file. One trailing line
@@ -289,17 +363,23 @@ func (c *Config) Warnings() []string {
 		return warnings // file modes there say nothing about who can read a file
 	}
 	for _, acct := range c.Accounts {
-		if acct.PasswordFile == "" {
-			continue
+		files := []string{acct.PasswordFile}
+		if acct.WakeEnabled() {
+			files = append(files, acct.Wake.URLFile)
 		}
-		info, err := os.Stat(acct.PasswordFile)
-		if err != nil {
-			continue // Password reports unreadable files
-		}
-		if info.Mode().Perm()&0o004 != 0 {
-			warnings = append(warnings, fmt.Sprintf(
-				"account %q: %s can be read by every user on this machine (mode %04o); chmod 600 is safer",
-				acct.Name, acct.PasswordFile, info.Mode().Perm()))
+		for _, file := range files {
+			if file == "" {
+				continue
+			}
+			info, err := os.Stat(file)
+			if err != nil {
+				continue // reading the secret reports files that cannot be read
+			}
+			if info.Mode().Perm()&0o004 != 0 {
+				warnings = append(warnings, fmt.Sprintf(
+					"account %q: %s can be read by every user on this machine (mode %04o); chmod 600 is safer",
+					acct.Name, file, info.Mode().Perm()))
+			}
 		}
 	}
 	return warnings

@@ -8,7 +8,7 @@
 <p align="center">An IMAP to JMAP bridge with push, no Google required.</p>
 
 > [!WARNING]
-> Kittiwake is in early development. So far it can watch a mailbox and log the mail that arrives; it does not send push notifications yet. This README describes what is being built, and the [roadmap](#roadmap) shows what exists.
+> Kittiwake is in early development. So far it can watch a mailbox, log the mail that arrives and send wake signals to a mail app. Notifications of its own and JMAP are still to come. This README describes what is being built, and the [roadmap](#roadmap) shows what exists.
 
 ## What it is
 
@@ -67,7 +67,7 @@ Wake and Notify need only the first two parts, and open no listening port.
 ## Roadmap
 
 - [x] **1. Core watcher.** Config loading, IMAP login, IDLE with keepalive and reconnect.
-- [ ] **2. Wake mode.** Push sender with a host allowlist; wake signals.
+- [x] **2. Wake mode.** Push sender with a host allowlist; wake signals.
 - [ ] **3. Notify mode.** ntfy notifications with three levels of detail.
 - [ ] **4. JMAP: read.** Session, folders, message lists and bodies, attachments.
 - [ ] **5. JMAP: sync and push.** Incremental changes, encrypted push subscriptions, EventSource.
@@ -79,7 +79,7 @@ Planned after that: several accounts under one instance, sign-in through an Open
 
 ## Trying it
 
-What exists so far is the watcher. Kittiwake logs in to your mailbox, waits for mail, and writes a log line for each new message. It opens folders read-only and changes nothing in the mailbox.
+What exists so far is the watcher and Wake mode. Kittiwake logs in to your mailbox, waits for mail, and writes a log line for each new message. It opens folders read-only and changes nothing in the mailbox. With Wake mode switched on, it also tells your mail app to check for mail.
 
 You need [Go](https://go.dev/dl/) 1.26 or newer.
 
@@ -110,11 +110,47 @@ level=INFO msg=watching account=personal folder=INBOX messages=42 capabilities="
 level=INFO msg="new mail" account=personal folder=INBOX count=1 first_uid=4321 last_uid=4321
 ```
 
-Logs name accounts, folders and message numbers, and never contain mail content, addresses or passwords. `-log-level debug` adds more detail, including the server's own wording when it turns a request down, which is the one place text from outside Kittiwake appears.
+Logs name accounts, folders and message numbers, and never contain mail content, addresses or passwords. `-log-level debug` adds more detail, including a server's own wording when it turns a request down, which is the one place text from outside Kittiwake appears.
+
+### Wake mode
+
+Wake mode needs a mail app that can hand out an address to be woken through. [Sterna Mail](https://zff.dev/emon/sterna-mail) offers one for IMAP accounts and calls it a relay push address. The address comes from the UnifiedPush app on your phone, such as ntfy.
+
+1. In the mail app, ask for the address and copy it. Treat it as a secret: anyone who has it can make your phone check for mail.
+2. Put it in a file next to `kittiwake.toml`, alone on one line and readable only by you:
+
+   ```sh
+   touch personal.wake-url && chmod 600 personal.wake-url
+   ```
+
+3. In `kittiwake.toml`, list the host of that address under `[push]`, and switch the mode on for the account:
+
+   ```toml
+   [push]
+   allowed_hosts = ["ntfy.example.org"]
+
+   [[account]]
+   # name, imap, username and password_file as before
+
+     [account.wake]
+     url_file = "personal.wake-url"
+   ```
+
+Kittiwake then posts a signal to that address when it starts watching, and whenever mail arrives:
+
+```text
+level=INFO msg="wake signals on" account=personal
+level=INFO msg="new mail" account=personal folder=INBOX count=1 first_uid=4322 last_uid=4322
+level=INFO msg="wake signal sent" account=personal
+```
+
+A signal says nothing about the mail: no sender, no subject, not even a count. Mail that arrives in a burst gets one signal, and signals are kept at least ten seconds apart so that the app can finish one check before the next. If the app gives you a new address, put it in the file; Kittiwake reads the file before every signal, so there is nothing to restart.
 
 ## Configuration
 
-Configuration is a single TOML file. [`kittiwake.example.toml`](kittiwake.example.toml) is a starting point. These settings exist today, each inside an `[[account]]` block:
+Configuration is a single TOML file. [`kittiwake.example.toml`](kittiwake.example.toml) is a starting point. These settings exist today.
+
+`[[account]]` describes a mailbox. One account is supported for now.
 
 | Setting | Meaning |
 | --- | --- |
@@ -125,9 +161,23 @@ Configuration is a single TOML file. [`kittiwake.example.toml`](kittiwake.exampl
 | `password_env` | The name of an environment variable holding the password, as an alternative to `password_file` |
 | `watch` | The folders to watch. Defaults to the inbox. Each folder holds one connection to the server |
 
-Secrets are read from files or environment variables, never written in the config itself. A setting Kittiwake does not recognise is an error, so a typing mistake cannot pass unnoticed. One account is supported for now.
+`[account.wake]` switches Wake mode on for the account above it.
 
-The three modes will add settings of their own. This sketch shows the intended shape, which will change before the first release:
+| Setting | Meaning |
+| --- | --- |
+| `url_file` | A file holding the wake address alone on one line, with a relative path treated like `password_file` |
+| `url_env` | The name of an environment variable holding the wake address, as an alternative to `url_file` |
+| `enabled` | Set to `false` to switch the mode off without removing the section |
+
+`[push]` governs every push message Kittiwake sends.
+
+| Setting | Meaning |
+| --- | --- |
+| `allowed_hosts` | The hosts Kittiwake may post to, each as a name or address with an optional port, which is 443 if left out. Anything else is refused, and so is anything that is not HTTPS. Redirects are never followed |
+
+Secrets are read from files or environment variables, never written in the config itself. A setting Kittiwake does not recognise is an error, so a typing mistake cannot pass unnoticed.
+
+The other two modes will add settings of their own. This sketch shows the intended shape with all three, and the parts that do not exist yet will change before the first release:
 
 ```toml
 [push]

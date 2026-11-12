@@ -31,11 +31,12 @@ type server interface {
 
 // run is a watcher under test.
 type run struct {
-	t      *testing.T
-	opts   Options
-	events chan Event
-	logs   *lockedBuffer
-	stop   func()
+	t       *testing.T
+	opts    Options
+	events  chan Event   // NewMail events
+	resyncs atomic.Int64 // how many Resync events there have been
+	logs    *lockedBuffer
+	stop    func()
 }
 
 // prepare sets up a watcher for the inbox on srv without starting it, so
@@ -44,12 +45,18 @@ func prepare(t *testing.T, srv server) *run {
 	t.Helper()
 	r := &run{t: t, events: make(chan Event, 64), logs: &lockedBuffer{}}
 	r.opts = Options{
-		Account:   "test",
-		Addr:      srv.Addr(),
-		Username:  imaptest.Username,
-		Password:  func() (string, error) { return imaptest.Password, nil },
-		Folder:    "INBOX",
-		OnEvent:   func(e Event) { r.events <- e },
+		Account:  "test",
+		Addr:     srv.Addr(),
+		Username: imaptest.Username,
+		Password: func() (string, error) { return imaptest.Password, nil },
+		Folder:   "INBOX",
+		OnEvent: func(e Event) {
+			if e.Kind == Resync {
+				r.resyncs.Add(1)
+				return
+			}
+			r.events <- e
+		},
 		Logger:    slog.New(slog.NewTextHandler(r.logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
 		TLSConfig: srv.TLSConfig(),
 	}
@@ -373,6 +380,34 @@ func TestStartsOverWhenTheFolderIsRenumbered(t *testing.T) {
 	if got := r.collect(1); got[0] != uid {
 		t.Errorf("got UID %d, want %d", got[0], uid)
 	}
+}
+
+func TestSaysWhenItCannotAccountForThePast(t *testing.T) {
+	srv := imaptest.NewServer(t)
+	srv.Deliver("INBOX")
+	r := watch(t, srv, nil)
+	idling(t, srv, 1)
+
+	// Mail may have arrived before the watcher started.
+	if n := r.resyncs.Load(); n != 1 {
+		t.Fatalf("%d Resync events after the first connection, want 1", n)
+	}
+
+	// An outage is different: the watcher knows what it had seen.
+	srv.DropConnections()
+	idling(t, srv, 2)
+	r.logged("reconnected")
+	if n := r.resyncs.Load(); n != 1 {
+		t.Errorf("%d Resync events after reconnecting to an unchanged folder, want 1", n)
+	}
+
+	// A renumbered folder leaves it in the dark again.
+	release := srv.Hold()
+	srv.ReplaceFolder("INBOX")
+	srv.DropConnections()
+	release()
+	r.logged("renumbered")
+	eventually(t, "a second Resync event", func() bool { return r.resyncs.Load() == 2 })
 }
 
 func TestWrongPasswordIsNotHammered(t *testing.T) {

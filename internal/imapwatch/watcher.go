@@ -38,8 +38,24 @@ const (
 	defaultShutdownGrace = 3 * time.Second
 )
 
-// Event reports messages that have appeared in a watched folder.
+// Kind says what an Event reports.
+type Kind int
+
+const (
+	// NewMail reports messages that have arrived in the folder.
+	NewMail Kind = iota
+
+	// Resync reports that the watcher has started from the folder as it is
+	// now and cannot say what arrived before. That is the case when it
+	// first opens a folder, and when the server has renumbered one. Mail
+	// may have come in unnoticed, so whoever depends on the watcher should
+	// look for itself.
+	Resync
+)
+
+// Event reports a change in a watched folder.
 type Event struct {
+	Kind    Kind
 	Account string
 	Folder  string
 
@@ -47,7 +63,8 @@ type Event struct {
 	// to. UIDs from different generations cannot be compared.
 	UIDValidity uint32
 
-	// UIDs lists the new messages, oldest first. It is never empty.
+	// UIDs lists the new messages, oldest first. It is empty for a Resync
+	// and never empty for NewMail.
 	UIDs []uint32
 }
 
@@ -69,8 +86,8 @@ type Options struct {
 	// Folder is the folder to watch.
 	Folder string
 
-	// OnEvent is called with each batch of new mail, on the watcher's own
-	// goroutine. The folder is not checked again until it returns.
+	// OnEvent is called with each event, on the watcher's own goroutine.
+	// The folder is not checked again until it returns.
 	OnEvent func(Event)
 
 	// Logger receives connection and error messages. They carry the account
@@ -185,9 +202,10 @@ func (w *Watcher) logFailure(err error, uptime, delay time.Duration) {
 	}
 }
 
-// emit hands a batch of new mail to the event handler.
-func (w *Watcher) emit(uids []uint32) {
+// emit hands an event to the handler.
+func (w *Watcher) emit(kind Kind, uids []uint32) {
 	w.opts.OnEvent(Event{
+		Kind:        kind,
 		Account:     w.opts.Account,
 		Folder:      w.opts.Folder,
 		UIDValidity: w.uidValidity,

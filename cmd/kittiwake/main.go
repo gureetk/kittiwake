@@ -1,7 +1,7 @@
-// Command kittiwake watches IMAP mailboxes and reports new mail.
+// Command kittiwake watches IMAP mailboxes and tells a phone about new mail.
 //
-// At this stage it logs each new message it sees. Sending push notifications
-// builds on that and comes next.
+// At this stage it logs each new message it sees and, for an account with
+// wake signals switched on, tells a mail app to check its mailbox.
 package main
 
 import (
@@ -17,18 +17,24 @@ import (
 	"runtime/debug"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/gureetk/kittiwake/internal/config"
 	"github.com/gureetk/kittiwake/internal/imapwatch"
+	"github.com/gureetk/kittiwake/internal/push"
+	"github.com/gureetk/kittiwake/internal/wake"
 )
 
 // version can be set at build time with -ldflags "-X main.version=...".
 var version string
 
-// testTLS is nil except in tests, which use it to trust a test server's
-// certificate. The program itself always checks a mail server against the
-// certificates the system trusts.
-var testTLS *tls.Config
+// testOnly holds settings that nothing but the tests change. The program
+// itself always checks servers against the certificates the system trusts,
+// and keeps the usual pause between wake signals.
+var testOnly struct {
+	tlsConfig *tls.Config   // trusts the test servers' certificates
+	wakeGap   time.Duration // a shorter pause between wake signals
+}
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -78,13 +84,32 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		logger.Warn(warning)
 	}
 
-	var watchers []*imapwatch.Watcher
+	sender, err := push.NewSender(push.Options{AllowedHosts: cfg.Push.AllowedHosts, TLSConfig: testOnly.tlsConfig})
+	if err != nil {
+		fmt.Fprintf(stderr, "kittiwake: %v\n", err)
+		return 1
+	}
+
+	var (
+		watchers []*imapwatch.Watcher
+		wakers   []*wake.Waker
+	)
 	for _, acct := range cfg.Accounts {
-		// A secret that cannot be read is better reported now than after
-		// the first connection attempt.
+		// A secret that cannot be read, or an address that may not be used,
+		// is better reported now than when the first mail arrives.
 		if _, err := acct.Password(); err != nil {
 			fmt.Fprintf(stderr, "kittiwake: account %q: %v\n", acct.Name, err)
 			return 1
+		}
+		var waker *wake.Waker
+		if acct.WakeEnabled() {
+			waker, err = newWaker(acct, sender, logger)
+			if err != nil {
+				fmt.Fprintf(stderr, "kittiwake: account %q: %v\n", acct.Name, err)
+				return 1
+			}
+			wakers = append(wakers, waker)
+			logger.Info("wake signals on", "account", acct.Name)
 		}
 		for _, folder := range acct.Watch {
 			w, err := imapwatch.New(imapwatch.Options{
@@ -93,9 +118,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 				Username:  acct.Username,
 				Password:  acct.Password,
 				Folder:    folder,
-				OnEvent:   logEvent(logger),
+				OnEvent:   onEvent(logger, waker),
 				Logger:    logger,
-				TLSConfig: testTLS,
+				TLSConfig: testOnly.tlsConfig,
 			})
 			if err != nil {
 				fmt.Fprintf(stderr, "kittiwake: account %q: %v\n", acct.Name, err)
@@ -106,32 +131,76 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 
 	logger.Info("kittiwake started", "version", buildVersion(), "folders", len(watchers))
-	var wg sync.WaitGroup
-	for _, w := range watchers {
-		wg.Add(1)
+
+	// The wakers stop after the watchers, so that mail seen just before a
+	// shutdown still gets its signal.
+	wakeCtx, stopWakers := context.WithCancel(context.Background())
+	defer stopWakers()
+	var watching, waking sync.WaitGroup
+	for _, w := range wakers {
+		waking.Add(1)
 		go func() {
-			defer wg.Done()
+			defer waking.Done()
+			w.Run(wakeCtx)
+		}()
+	}
+	for _, w := range watchers {
+		watching.Add(1)
+		go func() {
+			defer watching.Done()
 			w.Run(ctx)
 		}()
 	}
 	<-ctx.Done()
 	logger.Info("stopping")
-	wg.Wait()
+	watching.Wait()
+	stopWakers()
+	waking.Wait()
 	logger.Info("stopped")
 	return 0
 }
 
-// logEvent returns the event log: one line per batch of new mail, naming
-// the messages by UID and nothing else.
-func logEvent(logger *slog.Logger) func(imapwatch.Event) {
+// newWaker sets up wake signals for an account. The address is read and
+// checked here, so that a mistake shows at start-up.
+func newWaker(acct config.Account, sender *push.Sender, logger *slog.Logger) (*wake.Waker, error) {
+	address, err := acct.Wake.Address()
+	if err != nil {
+		return nil, fmt.Errorf("wake address: %w", err)
+	}
+	if err := sender.Check(address); err != nil {
+		var host *push.HostError
+		if errors.As(err, &host) {
+			return nil, fmt.Errorf("wake address: %w; add %q to allowed_hosts under [push]", err, host.Host)
+		}
+		return nil, fmt.Errorf("wake address: %w", err)
+	}
+	return wake.New(wake.Options{
+		Account: acct.Name,
+		Address: acct.Wake.Address,
+		Sender:  sender,
+		Logger:  logger,
+		MinGap:  testOnly.wakeGap,
+	})
+}
+
+// onEvent returns what is done with a watcher's events. New mail goes in the
+// event log, one line per batch, naming the messages by UID and nothing
+// else. And any event is a reason to wake the mail app: a Resync means mail
+// may have arrived unseen.
+func onEvent(logger *slog.Logger, waker *wake.Waker) func(imapwatch.Event) {
 	return func(e imapwatch.Event) {
-		logger.Info("new mail",
-			"account", e.Account,
-			"folder", e.Folder,
-			"count", len(e.UIDs),
-			"first_uid", e.UIDs[0],
-			"last_uid", e.UIDs[len(e.UIDs)-1],
-		)
+		if e.Kind == imapwatch.NewMail && len(e.UIDs) > 0 {
+			logger.Info("new mail",
+				"account", e.Account,
+				"folder", e.Folder,
+				"count", len(e.UIDs),
+				"first_uid", e.UIDs[0],
+				"last_uid", e.UIDs[len(e.UIDs)-1],
+			)
+		}
+		if waker != nil {
+			waker.Trigger()
+		}
 	}
 }
 

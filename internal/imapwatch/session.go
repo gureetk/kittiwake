@@ -196,7 +196,8 @@ func (s *session) open() error {
 	return nil
 }
 
-// startFrom treats everything now in the folder as already seen.
+// startFrom treats everything now in the folder as already seen, and says
+// so with a Resync event.
 func (s *session) startFrom(data *imap.SelectData) error {
 	w := s.w
 	var last imap.UID
@@ -212,6 +213,7 @@ func (s *session) startFrom(data *imap.SelectData) error {
 		last = highestUID(found)
 	}
 	w.primed, w.uidValidity, w.lastUID = true, data.UIDValidity, last
+	w.emit(Resync, nil)
 	return nil
 }
 
@@ -254,7 +256,7 @@ func (s *session) report() error {
 	if more {
 		s.signal()
 	}
-	w.emit(uids)
+	w.emit(NewMail, uids)
 	return nil
 }
 
