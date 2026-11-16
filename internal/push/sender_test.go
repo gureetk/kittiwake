@@ -88,6 +88,48 @@ func TestSendPostsTheMessage(t *testing.T) {
 	}
 }
 
+func TestSendPassesExtraHeadersAndKeepsThemToItself(t *testing.T) {
+	const token = "tk_S3cretAccessToken"
+	e := endpoint(t, func(n int, w http.ResponseWriter) {
+		if n == 1 {
+			w.WriteHeader(http.StatusCreated)
+			return
+		}
+		// A server that repeats the credential it was given.
+		w.WriteHeader(http.StatusForbidden)
+		io.WriteString(w, "token "+token+" may not write to this topic")
+	})
+	msg := Message{
+		URL:     address(e),
+		Header:  http.Header{"Authorization": {"Bearer " + token}, "X-Firebase": {"no"}},
+		Secrets: []string{token},
+	}
+	s := sender(t, e)
+	if err := s.Send(context.Background(), msg, nil); err != nil {
+		t.Fatal(err)
+	}
+	got := e.Requests()[0]
+	if auth := got.Header.Get("Authorization"); auth != "Bearer "+token {
+		t.Errorf("Authorization = %q", auth)
+	}
+	if got.Header.Get("X-Firebase") != "no" {
+		t.Errorf("X-Firebase = %q, want no", got.Header.Get("X-Firebase"))
+	}
+	// Without a time to live, the request does not claim one.
+	if _, ok := got.Header["Ttl"]; ok {
+		t.Errorf("TTL = %q, want no such header", got.Header.Get("TTL"))
+	}
+
+	err := s.Send(context.Background(), msg, nil)
+	var failure *Error
+	if !errors.As(err, &failure) || failure.Status != http.StatusForbidden {
+		t.Fatalf("got %v, want a failure with status 403", err)
+	}
+	if failure.Detail != "" || strings.Contains(err.Error(), token) {
+		t.Errorf("the failure repeats the credential: %#v", failure)
+	}
+}
+
 func TestSendAcceptsAnySuccessStatus(t *testing.T) {
 	for _, code := range []int{200, 201, 202, 204} {
 		e := endpoint(t, status(code))

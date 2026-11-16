@@ -1,7 +1,9 @@
 // Command kittiwake watches IMAP mailboxes and tells a phone about new mail.
 //
-// At this stage it logs each new message it sees and, for an account with
-// wake signals switched on, tells a mail app to check its mailbox.
+// At this stage it logs each new message it sees. For an account with wake
+// signals switched on it tells a mail app to check its mailbox, and for one
+// with notifications switched on it publishes a notification for the ntfy
+// app to show.
 package main
 
 import (
@@ -21,6 +23,7 @@ import (
 
 	"github.com/gureetk/kittiwake/internal/config"
 	"github.com/gureetk/kittiwake/internal/imapwatch"
+	"github.com/gureetk/kittiwake/internal/notify"
 	"github.com/gureetk/kittiwake/internal/push"
 	"github.com/gureetk/kittiwake/internal/wake"
 )
@@ -91,8 +94,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 
 	var (
-		watchers []*imapwatch.Watcher
-		wakers   []*wake.Waker
+		watchers  []*imapwatch.Watcher
+		wakers    []*wake.Waker
+		notifiers []*notify.Notifier
 	)
 	for _, acct := range cfg.Accounts {
 		// A secret that cannot be read, or an address that may not be used,
@@ -111,6 +115,21 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			wakers = append(wakers, waker)
 			logger.Info("wake signals on", "account", acct.Name)
 		}
+		var notifier *notify.Notifier
+		// How many messages arriving together the watchers describe. It
+		// stays at zero, and nothing of any message is read, unless
+		// notifications are set to show some of it.
+		details := 0
+		if acct.NotifyEnabled() {
+			notifier, err = newNotifier(acct, sender, logger)
+			if err != nil {
+				fmt.Fprintf(stderr, "kittiwake: account %q: %v\n", acct.Name, err)
+				return 1
+			}
+			notifiers = append(notifiers, notifier)
+			details = notifier.Details()
+			logger.Info("notifications on", "account", acct.Name, "content", acct.Notify.Level().String())
+		}
 		for _, folder := range acct.Watch {
 			w, err := imapwatch.New(imapwatch.Options{
 				Account:   acct.Name,
@@ -118,7 +137,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 				Username:  acct.Username,
 				Password:  acct.Password,
 				Folder:    folder,
-				OnEvent:   onEvent(logger, waker),
+				OnEvent:   onEvent(logger, waker, notifier),
+				Details:   details,
 				Logger:    logger,
 				TLSConfig: testOnly.tlsConfig,
 			})
@@ -132,16 +152,23 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 	logger.Info("kittiwake started", "version", buildVersion(), "folders", len(watchers))
 
-	// The wakers stop after the watchers, so that mail seen just before a
-	// shutdown still gets its signal.
-	wakeCtx, stopWakers := context.WithCancel(context.Background())
-	defer stopWakers()
-	var watching, waking sync.WaitGroup
+	// What tells the phone stops after the watchers, so that mail seen just
+	// before a shutdown is still passed on.
+	tellCtx, stopTelling := context.WithCancel(context.Background())
+	defer stopTelling()
+	var watching, telling sync.WaitGroup
 	for _, w := range wakers {
-		waking.Add(1)
+		telling.Add(1)
 		go func() {
-			defer waking.Done()
-			w.Run(wakeCtx)
+			defer telling.Done()
+			w.Run(tellCtx)
+		}()
+	}
+	for _, n := range notifiers {
+		telling.Add(1)
+		go func() {
+			defer telling.Done()
+			n.Run(tellCtx)
 		}()
 	}
 	for _, w := range watchers {
@@ -154,8 +181,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	<-ctx.Done()
 	logger.Info("stopping")
 	watching.Wait()
-	stopWakers()
-	waking.Wait()
+	stopTelling()
+	telling.Wait()
 	logger.Info("stopped")
 	return 0
 }
@@ -183,11 +210,41 @@ func newWaker(acct config.Account, sender *push.Sender, logger *slog.Logger) (*w
 	})
 }
 
+// newNotifier sets up notifications for an account. The address and the
+// token are read and checked here, so that a mistake shows at start-up.
+func newNotifier(acct config.Account, sender *push.Sender, logger *slog.Logger) (*notify.Notifier, error) {
+	opts := notify.Options{
+		Account: acct.Name,
+		Address: acct.Notify.Address,
+		Content: acct.Notify.Level(),
+		Sender:  sender,
+		Logger:  logger,
+	}
+	if acct.Notify.HasToken() {
+		opts.Token = acct.Notify.Token
+	}
+	notifier, err := notify.New(opts)
+	if err != nil {
+		return nil, err
+	}
+	if err := notifier.Check(); err != nil {
+		var host *push.HostError
+		if errors.As(err, &host) {
+			return nil, fmt.Errorf("%w; add %q to allowed_hosts under [push]", err, host.Host)
+		}
+		return nil, err
+	}
+	return notifier, nil
+}
+
 // onEvent returns what is done with a watcher's events. New mail goes in the
 // event log, one line per batch, naming the messages by UID and nothing
-// else. And any event is a reason to wake the mail app: a Resync means mail
-// may have arrived unseen.
-func onEvent(logger *slog.Logger, waker *wake.Waker) func(imapwatch.Event) {
+// else, and is handed to the notifier if there is one. And any event is a
+// reason to wake the mail app: a Resync means mail may have arrived unseen.
+//
+// A Resync brings no notification. There is nothing to say about mail that
+// may or may not have arrived.
+func onEvent(logger *slog.Logger, waker *wake.Waker, notifier *notify.Notifier) func(imapwatch.Event) {
 	return func(e imapwatch.Event) {
 		if e.Kind == imapwatch.NewMail && len(e.UIDs) > 0 {
 			logger.Info("new mail",
@@ -197,6 +254,13 @@ func onEvent(logger *slog.Logger, waker *wake.Waker) func(imapwatch.Event) {
 				"first_uid", e.UIDs[0],
 				"last_uid", e.UIDs[len(e.UIDs)-1],
 			)
+			if notifier != nil {
+				mails := make([]notify.Mail, len(e.Messages))
+				for i, m := range e.Messages {
+					mails[i] = notify.Mail{FromName: m.FromName, FromAddress: m.FromAddress, Subject: m.Subject}
+				}
+				notifier.Add(len(e.UIDs), mails)
+			}
 		}
 		if waker != nil {
 			waker.Trigger()

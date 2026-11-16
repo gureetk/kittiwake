@@ -18,6 +18,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 
+	"github.com/gureetk/kittiwake/internal/notify"
 	"github.com/gureetk/kittiwake/internal/push"
 )
 
@@ -65,6 +66,10 @@ type Account struct {
 	// Wake configures wake signals. It is nil when the account has no
 	// [account.wake] section.
 	Wake *Wake `toml:"wake"`
+
+	// Notify configures notifications. It is nil when the account has no
+	// [account.notify] section.
+	Notify *Notify `toml:"notify"`
 }
 
 // Wake configures wake signals for an account: a push with no content, sent
@@ -86,6 +91,39 @@ type Wake struct {
 // WakeEnabled reports whether wake signals are switched on for the account.
 func (a Account) WakeEnabled() bool {
 	return a.Wake != nil && (a.Wake.Enabled == nil || *a.Wake.Enabled)
+}
+
+// Notify configures notifications for an account: a message about new mail,
+// published to a topic on an ntfy server for the ntfy app to show.
+type Notify struct {
+	// Enabled switches the mode off when false. A section without it
+	// counts as switched on.
+	Enabled *bool `toml:"enabled"`
+
+	// URLFile and URLEnv say where the address of the topic is kept: a file
+	// holding it alone on one line, or an environment variable. Exactly one
+	// of them must be set. The address is kept like a secret, because on a
+	// server that lets anyone subscribe, whoever has it can read the
+	// notifications.
+	URLFile string `toml:"url_file"`
+	URLEnv  string `toml:"url_env"`
+
+	// TokenFile and TokenEnv say where the access token for the server is
+	// kept, in the same way. At most one of them may be set, and neither
+	// for a server that asks for no token.
+	TokenFile string `toml:"token_file"`
+	TokenEnv  string `toml:"token_env"`
+
+	// Content says how much of a message a notification shows: "none",
+	// "sender" or "sender+subject". It defaults to "none", so that nothing
+	// of a message leaves the mailbox unless that is asked for.
+	Content string `toml:"content"`
+}
+
+// NotifyEnabled reports whether notifications are switched on for the
+// account.
+func (a Account) NotifyEnabled() bool {
+	return a.Notify != nil && (a.Notify.Enabled == nil || *a.Notify.Enabled)
 }
 
 var (
@@ -116,6 +154,10 @@ func Load(path string) (*Config, error) {
 		beside(&acct.PasswordFile)
 		if acct.Wake != nil {
 			beside(&acct.Wake.URLFile)
+		}
+		if acct.Notify != nil {
+			beside(&acct.Notify.URLFile)
+			beside(&acct.Notify.TokenFile)
 		}
 	}
 	return cfg, nil
@@ -235,6 +277,11 @@ func (a *Account) check() []error {
 			errs = append(errs, fmt.Errorf("wake: %w", err))
 		}
 	}
+	if a.NotifyEnabled() {
+		for _, err := range a.Notify.check() {
+			errs = append(errs, fmt.Errorf("notify: %w", err))
+		}
+	}
 
 	if a.Watch == nil {
 		a.Watch = []string{"INBOX"}
@@ -260,6 +307,27 @@ func (a *Account) check() []error {
 		seen[folder] = true
 	}
 
+	return errs
+}
+
+// check validates the settings for notifications and fills in defaults.
+func (n *Notify) check() []error {
+	var errs []error
+	if err := checkSecretSource("url", n.URLFile, n.URLEnv); err != nil {
+		errs = append(errs, err)
+	}
+	// The token is the one secret that may be left out.
+	if n.TokenFile != "" || n.TokenEnv != "" {
+		if err := checkSecretSource("token", n.TokenFile, n.TokenEnv); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if n.Content == "" {
+		n.Content = notify.ContentNone.String()
+	}
+	if _, err := notify.ParseContent(n.Content); err != nil {
+		errs = append(errs, fmt.Errorf("content: %w", err))
+	}
 	return errs
 }
 
@@ -315,6 +383,31 @@ func (w Wake) Address() (string, error) {
 	return readSecret(w.URLFile, w.URLEnv)
 }
 
+// Address returns the address of the topic notifications are published to,
+// reading it from its source on every call like a password. Errors never
+// contain any part of it.
+func (n Notify) Address() (string, error) {
+	return readSecret(n.URLFile, n.URLEnv)
+}
+
+// HasToken reports whether an access token is configured.
+func (n Notify) HasToken() bool {
+	return n.TokenFile != "" || n.TokenEnv != ""
+}
+
+// Token returns the access token for the push server, reading it from its
+// source on every call like a password. Errors never contain any part of
+// it.
+func (n Notify) Token() (string, error) {
+	return readSecret(n.TokenFile, n.TokenEnv)
+}
+
+// Level returns how much of a message a notification shows.
+func (n Notify) Level() notify.Content {
+	level, _ := notify.ParseContent(n.Content) // checked when the file was read
+	return level
+}
+
 // readSecret reads a secret from an environment variable if one is named,
 // and from a file otherwise.
 func readSecret(file, env string) (string, error) {
@@ -366,6 +459,9 @@ func (c *Config) Warnings() []string {
 		files := []string{acct.PasswordFile}
 		if acct.WakeEnabled() {
 			files = append(files, acct.Wake.URLFile)
+		}
+		if acct.NotifyEnabled() {
+			files = append(files, acct.Notify.URLFile, acct.Notify.TokenFile)
 		}
 		for _, file := range files {
 			if file == "" {

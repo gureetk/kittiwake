@@ -53,13 +53,24 @@ type Server struct {
 	accepted atomic.Int64
 	logins   atomic.Int64
 	idles    atomic.Int64
+	fetches  atomic.Int64
 
 	mu       sync.Mutex
 	password string
 	conns    []net.Conn
 	gate     chan struct{} // not nil while the server is held
 	muted    bool
+	details  detailMode
 }
+
+// detailMode is what the server does when asked about a message.
+type detailMode int
+
+const (
+	answerDetails detailMode = iota
+	refuseDetails
+	dropOnDetails
+)
 
 // NewServer starts a server that stops when the test ends.
 func NewServer(tb testing.TB) *Server {
@@ -131,10 +142,19 @@ func (s *Server) ReplaceFolder(name string) {
 }
 
 // Deliver adds a message to a folder, as arriving mail would, and returns
-// its UID.
+// its UID. The message is from "Sender <sender@example.org>" and its subject
+// is "Test message".
 func (s *Server) Deliver(folder string) uint32 {
 	s.tb.Helper()
-	data, err := s.user.Append(folder, strings.NewReader(message), &imap.AppendOptions{})
+	return s.DeliverMessage(folder, message)
+}
+
+// DeliverMessage adds the given message to a folder and returns its UID.
+// The text is a whole message as it travels: header lines, an empty line and
+// the body, with lines ending in "\r\n".
+func (s *Server) DeliverMessage(folder, text string) uint32 {
+	s.tb.Helper()
+	data, err := s.user.Append(folder, strings.NewReader(text), &imap.AppendOptions{})
 	if err != nil {
 		s.tb.Fatal(err)
 	}
@@ -173,9 +193,9 @@ func (s *Server) DropConnections() {
 	}
 }
 
-// Hold makes the server stop answering logins, folder opens and searches,
-// and stop confirming the end of IDLE, until release is called. Connections
-// stay open, as with a server that has hung.
+// Hold makes the server stop answering logins, folder opens, searches and
+// requests for message details, and stop confirming the end of IDLE, until
+// release is called. Connections stay open, as with a server that has hung.
 func (s *Server) Hold() (release func()) {
 	s.mu.Lock()
 	if s.gate == nil {
@@ -218,6 +238,24 @@ func (s *Server) isMuted() bool {
 	return s.muted
 }
 
+// RefuseDetails makes the server answer NO when asked about a message,
+// until it is called again with false.
+func (s *Server) RefuseDetails(refuse bool) { s.setDetails(refuse, refuseDetails) }
+
+// DropOnDetails makes the server cut every connection when asked about a
+// message, until it is called again with false.
+func (s *Server) DropOnDetails(drop bool) { s.setDetails(drop, dropOnDetails) }
+
+func (s *Server) setDetails(on bool, mode detailMode) {
+	s.mu.Lock()
+	if on {
+		s.details = mode
+	} else {
+		s.details = answerDetails
+	}
+	s.mu.Unlock()
+}
+
 // Connections returns how many connections the server has accepted.
 func (s *Server) Connections() int { return int(s.accepted.Load()) }
 
@@ -226,6 +264,9 @@ func (s *Server) Logins() int { return int(s.logins.Load()) }
 
 // Idles returns how many times a client has entered IDLE.
 func (s *Server) Idles() int { return int(s.idles.Load()) }
+
+// DetailRequests returns how many times a client has asked about messages.
+func (s *Server) DetailRequests() int { return int(s.fetches.Load()) }
 
 // Transcript returns everything sent and received so far, on all
 // connections together.
@@ -286,6 +327,23 @@ func (sess *session) Select(mailbox string, options *imap.SelectOptions) (*imap.
 func (sess *session) Search(kind imapserver.NumKind, criteria *imap.SearchCriteria, options *imap.SearchOptions) (*imap.SearchData, error) {
 	sess.srv.wait()
 	return sess.UserSession.Search(kind, criteria, options)
+}
+
+func (sess *session) Fetch(w *imapserver.FetchWriter, numSet imap.NumSet, options *imap.FetchOptions) error {
+	sess.srv.fetches.Add(1)
+	sess.srv.wait()
+
+	sess.srv.mu.Lock()
+	mode := sess.srv.details
+	sess.srv.mu.Unlock()
+	switch mode {
+	case refuseDetails:
+		return &imap.Error{Type: imap.StatusResponseTypeNo, Text: "FETCH is not available"}
+	case dropOnDetails:
+		sess.srv.DropConnections()
+		return io.ErrClosedPipe
+	}
+	return sess.UserSession.Fetch(w, numSet, options)
 }
 
 func (sess *session) Poll(w *imapserver.UpdateWriter, allowExpunge bool) error {

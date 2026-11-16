@@ -8,7 +8,7 @@
 <p align="center">An IMAP to JMAP bridge with push, no Google required.</p>
 
 > [!WARNING]
-> Kittiwake is in early development. So far it can watch a mailbox, log the mail that arrives and send wake signals to a mail app. Notifications of its own and JMAP are still to come. This README describes what is being built, and the [roadmap](#roadmap) shows what exists.
+> Kittiwake is in early development. So far it can watch a mailbox, log the mail that arrives, send wake signals to a mail app and post notifications to ntfy. JMAP is still to come. This README describes what is being built, and the [roadmap](#roadmap) shows what exists.
 
 ## What it is
 
@@ -68,7 +68,7 @@ Wake and Notify need only the first two parts, and open no listening port.
 
 - [x] **1. Core watcher.** Config loading, IMAP login, IDLE with keepalive and reconnect.
 - [x] **2. Wake mode.** Push sender with a host allowlist; wake signals.
-- [ ] **3. Notify mode.** ntfy notifications with three levels of detail.
+- [x] **3. Notify mode.** ntfy notifications with three levels of detail.
 - [ ] **4. JMAP: read.** Session, folders, message lists and bodies, attachments.
 - [ ] **5. JMAP: sync and push.** Incremental changes, encrypted push subscriptions, EventSource.
 - [ ] **6. JMAP: write.** Flags, moves, deletes, drafts, folder management.
@@ -79,7 +79,7 @@ Planned after that: several accounts under one instance, sign-in through an Open
 
 ## Trying it
 
-What exists so far is the watcher and Wake mode. Kittiwake logs in to your mailbox, waits for mail, and writes a log line for each new message. It opens folders read-only and changes nothing in the mailbox. With Wake mode switched on, it also tells your mail app to check for mail.
+What exists so far is the watcher, Wake mode and Notify mode. Kittiwake logs in to your mailbox, waits for mail, and writes a log line for each new message. It opens folders read-only and changes nothing in the mailbox. With Wake mode switched on, it also tells your mail app to check for mail, and with Notify mode switched on, it posts a notification for the ntfy app to show.
 
 You need [Go](https://go.dev/dl/) 1.26 or newer.
 
@@ -146,6 +146,59 @@ level=INFO msg="wake signal sent" account=personal
 
 A signal says nothing about the mail: no sender, no subject, not even a count. Mail that arrives in a burst gets one signal, and signals are kept at least ten seconds apart so that the app can finish one check before the next. If the app gives you a new address, put it in the file; Kittiwake reads the file before every signal, so there is nothing to restart.
 
+### Notify mode
+
+Notify mode needs an [ntfy](https://ntfy.sh/) server and the ntfy app on your phone. It suits a mail app that cannot be woken, or no mail app at all. The notifications are Kittiwake's own and appear under the ntfy app.
+
+1. In the ntfy app, subscribe to a topic on your server. Unless the server limits who may subscribe, pick a name that cannot be guessed, because anyone who knows it can read what is posted there.
+2. Put the address of the topic, such as `https://ntfy.example.org/mail-personal`, in a file next to `kittiwake.toml`, alone on one line and readable only by you:
+
+   ```sh
+   touch personal.ntfy-url && chmod 600 personal.ntfy-url
+   ```
+
+   If the server wants a login before it lets anyone publish, create an [access token](https://docs.ntfy.sh/config/#access-tokens) there and put it in a second file in the same way.
+
+3. In `kittiwake.toml`, list the server under `[push]`, and switch the mode on for the account:
+
+   ```toml
+   [push]
+   allowed_hosts = ["ntfy.example.org"]
+
+   [[account]]
+   # name, imap, username and password_file as before
+
+     [account.notify]
+     url_file = "personal.ntfy-url"
+     # token_file = "personal.ntfy-token"
+     content = "none"
+   ```
+
+`content` decides how much of a message a notification shows:
+
+| `content` | Title | Text |
+| --- | --- | --- |
+| `"none"`, the default | New mail | 1 new message |
+| `"sender"` | Alice Example | New mail |
+| `"sender+subject"` | Alice Example | Lunch on Friday? |
+
+```text
+level=INFO msg="notifications on" account=personal content=none
+level=INFO msg="new mail" account=personal folder=INBOX count=1 first_uid=4323 last_uid=4323
+level=INFO msg="notification sent" account=personal messages=1
+```
+
+At `"none"`, mail that arrives together gets one notification that gives the number. At the other two levels each message gets a notification of its own, unless more than five arrive together, which get a single one that says how many there are. So does a message whose sender and subject are not known. Kittiwake does not announce mail that arrived while it was not running.
+
+The default says only that mail has arrived, and there is a reason for that. Whatever a notification shows is sent to the push server, kept there for a while so that a phone that was offline still gets it (ntfy keeps messages for 12 hours unless set otherwise), and shown on your lock screen. At `"none"`, Kittiwake does not read anything of a message. At the other two levels it asks the mail server for a summary of each new message's header, which is where the sender and the subject come from, and never for its text.
+
+A few more things to know:
+
+- A sender's name is whatever the sender wrote. As in any mail app, it is not proof of who sent the message.
+- Names and subjects written in UTF-8, ISO-8859-1, ISO-8859-15 or Windows-1252 are shown. One written in another character set is left out for now, and the notification falls back to the sender's address or to "New mail".
+- Kittiwake asks the push server not to pass a notification on to Google's Firebase. A server you run yourself only does that if you have set it up to. On ntfy.sh, which does, the ntfy app from Google Play then shows notifications late unless instant delivery is switched on in the app. The app from F-Droid always delivers that way.
+- With Wake mode on as well, a mail app that shows notifications of its own will give you two for each message.
+
 ## Configuration
 
 Configuration is a single TOML file. [`kittiwake.example.toml`](kittiwake.example.toml) is a starting point. These settings exist today.
@@ -169,6 +222,17 @@ Configuration is a single TOML file. [`kittiwake.example.toml`](kittiwake.exampl
 | `url_env` | The name of an environment variable holding the wake address, as an alternative to `url_file` |
 | `enabled` | Set to `false` to switch the mode off without removing the section |
 
+`[account.notify]` switches Notify mode on for the account above it.
+
+| Setting | Meaning |
+| --- | --- |
+| `url_file` | A file holding the address of the ntfy topic alone on one line, with a relative path treated like `password_file` |
+| `url_env` | The name of an environment variable holding the address, as an alternative to `url_file` |
+| `token_file` | A file holding an access token for the ntfy server alone on one line. Leave it out if the server asks for none |
+| `token_env` | The name of an environment variable holding the token, as an alternative to `token_file` |
+| `content` | How much of a message a notification shows: `"none"` (the default), `"sender"` or `"sender+subject"` |
+| `enabled` | Set to `false` to switch the mode off without removing the section |
+
 `[push]` governs every push message Kittiwake sends.
 
 | Setting | Meaning |
@@ -177,7 +241,7 @@ Configuration is a single TOML file. [`kittiwake.example.toml`](kittiwake.exampl
 
 Secrets are read from files or environment variables, never written in the config itself. A setting Kittiwake does not recognise is an error, so a typing mistake cannot pass unnoticed.
 
-The other two modes will add settings of their own. This sketch shows the intended shape with all three, and the parts that do not exist yet will change before the first release:
+JMAP mode will add settings of its own. This sketch shows the intended shape with all three modes, and the parts that do not exist yet will change before the first release:
 
 ```toml
 [push]
@@ -198,7 +262,7 @@ watch = ["INBOX"]
 
   [account.notify]
   enabled = false
-  url = "https://ntfy.example.org/mail"
+  url_file = "/etc/kittiwake/personal.ntfy-url"
   content = "none"        # none | sender | sender+subject
 
   [account.jmap]
@@ -214,6 +278,7 @@ Kittiwake holds the credentials for your mailbox, and in JMAP mode all of your m
 - Run it in its own container or virtual machine, with outbound access limited to your mail provider and your push server.
 - Use an app-specific password for the mailbox where your provider offers one.
 - A wake address is a secret. Anyone who has it can make your phone check for mail, though they cannot read anything.
+- The address of a notification topic is a secret too, unless the push server limits who may subscribe. Anyone who has it can read the notifications, and what they show is up to the `content` setting.
 - Do not expose JMAP mode to the internet.
 
 ## Non-goals

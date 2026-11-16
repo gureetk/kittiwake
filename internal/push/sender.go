@@ -133,9 +133,20 @@ type Message struct {
 	// ContentType says what Body is. It may be empty.
 	ContentType string
 
+	// Header holds further request headers, such as a credential. They are
+	// sent as they are and never reported.
+	Header http.Header
+
 	// TTL asks the push server to keep the message this long for a device
-	// that is offline.
+	// that is offline. Zero leaves the request without a TTL header, for
+	// servers that do not use one.
 	TTL time.Duration
+
+	// Secrets lists further strings that must stay out of anything Send
+	// reports, besides the address: a credential in Header, say, or a secret
+	// name carried in Body. A push server's answer that repeats one is
+	// thrown away.
+	Secrets []string
 }
 
 // Check reports whether a message may be posted to address. It must be an
@@ -257,15 +268,21 @@ func (s *Sender) post(ctx context.Context, msg Message) error {
 	if err := s.check(req.URL); err != nil {
 		return err
 	}
-	req.Header.Set("TTL", strconv.FormatInt(int64(msg.TTL/time.Second), 10))
+	for name, values := range msg.Header {
+		req.Header[http.CanonicalHeaderKey(name)] = values
+	}
+	if msg.TTL > 0 {
+		req.Header.Set("TTL", strconv.FormatInt(int64(msg.TTL/time.Second), 10))
+	}
 	req.Header.Set("User-Agent", "Kittiwake")
 	if msg.ContentType != "" {
 		req.Header.Set("Content-Type", msg.ContentType)
 	}
+	secrets := append(addressSecrets(req.URL), msg.Secrets...)
 
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return &Error{Temporary: true, cause: describe(err, req.URL)}
+		return &Error{Temporary: true, cause: describe(err, secrets)}
 	}
 	defer resp.Body.Close()
 	detail, _ := io.ReadAll(io.LimitReader(resp.Body, detailLimit))
@@ -277,8 +294,8 @@ func (s *Sender) post(ctx context.Context, msg Message) error {
 		return nil
 	}
 	failure := &Error{Status: resp.StatusCode, Detail: strings.TrimSpace(string(detail))}
-	if mentions(failure.Detail, req.URL) {
-		failure.Detail = "" // some servers repeat the address they were asked for
+	if mentions(failure.Detail, secrets) {
+		failure.Detail = "" // some servers repeat what they were sent
 	}
 	switch {
 	case resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone:
@@ -294,28 +311,33 @@ func (s *Sender) post(ctx context.Context, msg Message) error {
 
 // describe turns a failed request into words. The HTTP client's own error
 // quotes the address in full, so only its cause is used, and even that is
-// replaced if a part of the address turns up in it.
-func describe(err error, address *url.URL) string {
+// replaced if a secret turns up in it.
+func describe(err error, secrets []string) string {
 	var wrapped *url.Error
 	if errors.As(err, &wrapped) {
 		err = wrapped.Err
 	}
-	if text := err.Error(); !mentions(text, address) {
+	if text := err.Error(); !mentions(text, secrets) {
 		return text
 	}
 	return "the request failed"
 }
 
-// mentions reports whether text contains a secret part of address: its
-// path, its query, or any longer piece of either. A push address keeps its
+// addressSecrets returns the parts of an address that must not be repeated:
+// its path, its query, and every piece of either. A push address keeps its
 // secret in a long random path segment or query value, and a server may
 // well repeat that piece alone.
-func mentions(text string, address *url.URL) bool {
+func addressSecrets(address *url.URL) []string {
 	secrets := []string{address.Path, address.EscapedPath(), address.RawQuery}
 	secrets = append(secrets, strings.Split(address.Path, "/")...)
 	for _, values := range address.Query() {
 		secrets = append(secrets, values...)
 	}
+	return secrets
+}
+
+// mentions reports whether text contains one of the secrets.
+func mentions(text string, secrets []string) bool {
 	for _, secret := range secrets {
 		// Short pieces such as "/" or "v2" are not secrets, and looking for
 		// them would hide ordinary error messages.

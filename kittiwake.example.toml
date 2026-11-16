@@ -39,3 +39,27 @@ watch = ["INBOX"]
   enabled = false
   url_file = "/etc/kittiwake/personal.wake-url"
   # url_env = "KITTIWAKE_PERSONAL_WAKE_URL"
+
+  # Notifications: when mail arrives, Kittiwake posts a notification to a
+  # topic on an ntfy server, and the ntfy app shows it. The address of the
+  # topic looks like https://ntfy.example.org/mail-personal. It is kept like
+  # the password, because on a server that lets anyone subscribe, whoever
+  # knows it can read the notifications. Its host must be listed under [push]
+  # above.
+  [account.notify]
+  enabled = false
+  url_file = "/etc/kittiwake/personal.ntfy-url"
+  # url_env = "KITTIWAKE_PERSONAL_NTFY_URL"
+
+  # An access token, if the server wants a login before it lets anyone
+  # publish. Leave both out if it does not.
+  # token_file = "/etc/kittiwake/personal.ntfy-token"
+  # token_env = "KITTIWAKE_PERSONAL_NTFY_TOKEN"
+
+  # How much of a message a notification shows:
+  #   "none"            that mail has arrived, and nothing of the mail itself
+  #   "sender"          who each message is from
+  #   "sender+subject"  who it is from and its subject
+  # Whatever is shown passes through the push server and appears on the lock
+  # screen, so the default is "none".
+  content = "none"
