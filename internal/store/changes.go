@@ -197,6 +197,9 @@ type txn struct {
 	tx  *sql.Tx
 	seq int64
 
+	// began is where the log stood when the write began.
+	began int64
+
 	// mailboxes whose contents changed, which counts as a change to the
 	// mailbox itself because its counts are part of it. Each is recorded
 	// once, when the write is finished.
@@ -209,6 +212,7 @@ func (a *Account) begin(ctx context.Context, tx *sql.Tx) (*txn, error) {
 	if err := tx.QueryRowContext(ctx, "SELECT seq FROM accounts WHERE account = ?", a.key).Scan(&t.seq); err != nil {
 		return nil, err
 	}
+	t.began = t.seq
 	return t, nil
 }
 

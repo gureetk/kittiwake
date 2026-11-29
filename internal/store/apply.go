@@ -89,7 +89,8 @@ type NewEmail struct {
 // and size. Anything else that leaves the index is destroyed, and anything
 // that arrives is new.
 func (a *Account) Apply(ctx context.Context, b *Batch) error {
-	return a.st.write(ctx, func(tx *sql.Tx) error {
+	var moved bool
+	err := a.st.write(ctx, func(tx *sql.Tx) error {
 		t, err := a.begin(ctx, tx)
 		if err != nil {
 			return err
@@ -98,8 +99,16 @@ func (a *Account) Apply(ctx context.Context, b *Batch) error {
 		if err := ap.apply(b); err != nil {
 			return err
 		}
-		return t.finish()
+		if err := t.finish(); err != nil {
+			return err
+		}
+		moved = t.seq != t.began
+		return nil
 	})
+	if err == nil && moved {
+		a.st.changed(a.key)
+	}
+	return err
 }
 
 // applier carries the work of one Apply.

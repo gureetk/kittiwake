@@ -27,6 +27,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 
 	_ "github.com/ncruces/go-sqlite3/driver" // registers "sqlite3"
 )
@@ -44,6 +45,11 @@ type Store struct {
 	// tombstones is how many destroyed objects of each type the change log
 	// remembers. Tests lower it.
 	tombstones int
+
+	// waiting holds, for each account, a channel that is closed at the
+	// account's next change. See Account.Changed.
+	mu      sync.Mutex
+	waiting map[int64]chan struct{}
 }
 
 // ErrWrongKey is returned by Open when the index was made with another key.
@@ -79,7 +85,7 @@ func Open(path string, key Key) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{db: db, seal: newSealer(key), tombstones: defaultTombstones}
+	s := &Store{db: db, seal: newSealer(key), tombstones: defaultTombstones, waiting: make(map[int64]chan struct{})}
 	if err := s.prepare(); err != nil {
 		db.Close()
 		return nil, err
