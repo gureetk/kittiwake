@@ -46,6 +46,60 @@ func TestParseWatch(t *testing.T) {
 	}
 }
 
+func TestParseWake(t *testing.T) {
+	const push = "[push]\nallowed_hosts = [\"ntfy.example.org\", \"192.0.2.10:8443\"]\n"
+
+	tests := []struct {
+		name    string
+		wake    string
+		enabled bool
+	}{
+		{"no section", "", false},
+		{"section with a file", "[account.wake]\nurl_file = \"personal.wake-url\"\n", true},
+		{"section with a variable", "[account.wake]\nurl_env = \"WAKE_URL\"\n", true},
+		{"switched on", "[account.wake]\nenabled = true\nurl_file = \"personal.wake-url\"\n", true},
+		{"switched off", "[account.wake]\nenabled = false\nurl_file = \"personal.wake-url\"\n", false},
+		{"switched off and left empty", "[account.wake]\nenabled = false\n", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, err := Parse([]byte(push + valid + tt.wake))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := cfg.Accounts[0].WakeEnabled(); got != tt.enabled {
+				t.Errorf("WakeEnabled() = %v, want %v", got, tt.enabled)
+			}
+			if want := []string{"ntfy.example.org", "192.0.2.10:8443"}; !reflect.DeepEqual(cfg.Push.AllowedHosts, want) {
+				t.Errorf("allowed_hosts = %q, want %q", cfg.Push.AllowedHosts, want)
+			}
+		})
+	}
+}
+
+func TestWakeAddress(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wake-url")
+	if err := os.WriteFile(path, []byte("https://ntfy.example.org/up123?up=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Wake{URLFile: path}.Address()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "https://ntfy.example.org/up123?up=1"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+
+	t.Setenv("KITTIWAKE_TEST_WAKE_URL", "https://ntfy.example.org/up456?up=1")
+	got, err = Wake{URLEnv: "KITTIWAKE_TEST_WAKE_URL"}.Address()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "https://ntfy.example.org/up456?up=1"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
 func TestExampleFileIsValid(t *testing.T) {
 	if _, err := Load(filepath.Join("..", "..", "kittiwake.example.toml")); err != nil {
 		t.Fatal(err)
@@ -73,7 +127,14 @@ func TestParseRejects(t *testing.T) {
 		{"wrong type", account(name, imap, user, pass, `watch = "INBOX"`), "watch"},
 		{"single brackets", "[account]\n" + name + "\n", "double brackets"},
 		{"misspelt key", account(name, imap, user, `pasword_file = "x"`), "unknown setting: account.pasword_file"},
-		{"unknown table", valid + "[push]\nallowed_hosts = []\n", "unknown setting: push"},
+		{"unknown table", valid + "[server]\ndata_dir = \"/var/lib/kittiwake\"\n", "unknown setting: server"},
+		{"unknown wake setting", valid + "[account.wake]\nurl = \"https://ntfy.example.org/up123\"\n", "unknown setting: account.wake.url"},
+		{"wake without an address", valid + "[account.wake]\n", "wake: one of url_file or url_env is required"},
+		{"wake with two addresses", valid + "[account.wake]\nurl_file = \"a\"\nurl_env = \"B\"\n", "wake: set only one of"},
+		{"wake with a bad variable name", valid + "[account.wake]\nurl_env = \"WAKE URL\"\n", "wake: url_env is not a valid"},
+		{"allowed host with a scheme", "[push]\nallowed_hosts = [\"https://ntfy.example.org\"]\n" + valid, "push: allowed_hosts"},
+		{"allowed host with a wildcard", "[push]\nallowed_hosts = [\"*.example.org\"]\n" + valid, "wildcards are not supported"},
+		{"empty allowed host", "[push]\nallowed_hosts = [\"\"]\n" + valid, "push: allowed_hosts"},
 		{"password in the file", account(name, imap, user, `password = "hunter2"`), "unknown setting: account.password"},
 		{"no name", account(imap, user, pass), "account 1: name is required"},
 		{"bad name", account(`name = "My Mail"`, imap, user, pass), "name must be"},
@@ -129,7 +190,7 @@ func TestUnknownSettingDoesNotEchoItsValue(t *testing.T) {
 	}
 }
 
-func TestLoadResolvesPasswordFileNextToTheConfiguration(t *testing.T) {
+func TestLoadResolvesSecretFilesNextToTheConfiguration(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "kittiwake.toml")
 	absolute := filepath.Join(t.TempDir(), "personal.pass")
@@ -144,7 +205,7 @@ func TestLoadResolvesPasswordFileNextToTheConfiguration(t *testing.T) {
 	}
 	for _, tt := range tests {
 		content := fmt.Sprintf("[[account]]\nname = \"personal\"\nimap = \"imap.example.org:993\"\n"+
-			"username = \"me@example.org\"\npassword_file = %q\n", tt.setting)
+			"username = \"me@example.org\"\npassword_file = %q\n[account.wake]\nurl_file = %q\n", tt.setting, tt.setting)
 		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -154,6 +215,9 @@ func TestLoadResolvesPasswordFileNextToTheConfiguration(t *testing.T) {
 		}
 		if got := cfg.Accounts[0].PasswordFile; got != tt.want {
 			t.Errorf("password_file %q became %q, want %q", tt.setting, got, tt.want)
+		}
+		if got := cfg.Accounts[0].Wake.URLFile; got != tt.want {
+			t.Errorf("wake url_file %q became %q, want %q", tt.setting, got, tt.want)
 		}
 	}
 }
@@ -268,5 +332,18 @@ func TestWarnsAboutWorldReadableSecret(t *testing.T) {
 	w := cfg.Warnings()
 	if len(w) != 1 || !strings.Contains(w[0], "every user") {
 		t.Errorf("warnings = %q, want one about the file mode", w)
+	}
+
+	// The wake address is a secret too.
+	wakeFile := filepath.Join(t.TempDir(), "wake-url")
+	if err := os.WriteFile(wakeFile, []byte("https://ntfy.example.org/up123"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(wakeFile, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Accounts[0].Wake = &Wake{URLFile: wakeFile}
+	if w := cfg.Warnings(); len(w) != 2 || !strings.Contains(w[1], wakeFile) {
+		t.Errorf("warnings = %q, want a second one about the wake address file", w)
 	}
 }

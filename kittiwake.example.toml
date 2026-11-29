@@ -3,6 +3,12 @@
 # Copy this to kittiwake.toml and adjust it. Secrets never go in this file:
 # each one is read from a file of its own or from an environment variable.
 
+[push]
+# The hosts Kittiwake may post push messages to, each as a name or address
+# with an optional port (443 if left out). Anything else is refused, so with
+# nothing listed no push message leaves at all.
+allowed_hosts = ["ntfy.example.org"]
+
 [[account]]
 # A short label for logs: a-z, 0-9, hyphen and underscore.
 name = "personal"
@@ -23,3 +29,13 @@ password_file = "/etc/kittiwake/personal.pass"
 # Folders to watch. Each one holds its own connection to the server.
 # The inbox alone is the default.
 watch = ["INBOX"]
+
+  # Wake signals: when mail arrives, Kittiwake posts a signal with nothing in
+  # it to an address your mail app has handed out, and the app checks for
+  # mail. The address is a secret, kept like the password: alone on one line
+  # in a private file, or in an environment variable. Its host must be listed
+  # under [push] above.
+  [account.wake]
+  enabled = false
+  url_file = "/etc/kittiwake/personal.wake-url"
+  # url_env = "KITTIWAKE_PERSONAL_WAKE_URL"
