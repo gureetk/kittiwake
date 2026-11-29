@@ -40,6 +40,12 @@ name = "personal"
 # which is normally port 993. STARTTLS on port 143 is not supported.
 imap = "imap.example.org:993"
 
+# The submission server JMAP apps send through, as host:port, logged in with
+# the same username and password. Port 465 starts with TLS; any other port
+# must offer STARTTLS. Leave it out and the account cannot send.
+# smtp = "smtp.example.org:465"
+# smtp_tls = "starttls"   # only for an unusual port: "implicit" or "starttls"
+
 username = "me@example.org"
 
 # Where the password is kept. Set exactly one of the two.

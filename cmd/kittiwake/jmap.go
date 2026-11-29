@@ -18,6 +18,7 @@ import (
 	"github.com/gureetk/kittiwake/internal/jmappush"
 	"github.com/gureetk/kittiwake/internal/mailsync"
 	"github.com/gureetk/kittiwake/internal/push"
+	"github.com/gureetk/kittiwake/internal/smtpsend"
 	"github.com/gureetk/kittiwake/internal/store"
 )
 
@@ -92,13 +93,31 @@ func newJMAP(cfg *config.Config, sender *push.Sender, logger *slog.Logger) (*jma
 		if err := idx.SyncIdentities(context.Background(), acct.JMAP.Addresses, acct.JMAP.Name); err != nil {
 			return nil, fmt.Errorf("account %q: identities: %w", acct.Name, err)
 		}
+		var mailer jmapmail.Sender
+		if acct.SMTP != "" {
+			mode := smtpsend.TLSByPort
+			switch acct.SMTPTLS {
+			case "implicit":
+				mode = smtpsend.TLSImplicit
+			case "starttls":
+				mode = smtpsend.TLSStartTLS
+			}
+			s, err := smtpsend.New(smtpsend.Options{
+				Account: acct.Name, Addr: acct.SMTP, TLS: mode, Username: acct.Username, Password: acct.Password,
+				Logger: logger, TLSConfig: testOnly.tlsConfig,
+			})
+			if err != nil {
+				return nil, fmt.Errorf("account %q: smtp: %w", acct.Name, err)
+			}
+			mailer = s
+		}
 		accounts = append(accounts, &jmap.Account{
 			Name: acct.Name, Username: acct.Username, Index: idx,
 			Capabilities: jmapmail.AccountCapabilities(jmap.DefaultLimits),
 			Data: &jmapmail.Source{
 				Index: idx, Reader: reader, Writer: imapread.NewWriter(reader),
 				Stale: syncer.Trigger, Changed: syncer.TriggerFolder, SyncFolders: syncer.SyncFolders,
-				Addresses: acct.JMAP.Addresses,
+				Addresses: acct.JMAP.Addresses, Sender: mailer, Logger: logger.With("account", acct.Name),
 			},
 		})
 	}

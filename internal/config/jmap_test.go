@@ -127,8 +127,54 @@ func TestJMAPFilesNextToTheConfiguration(t *testing.T) {
 	}
 }
 
+// withSMTP is valid with a submission server.
+var withSMTP = strings.Replace(valid, "imap = \"imap.example.org:993\"\n", "imap = \"imap.example.org:993\"\nsmtp = \"smtp.example.org:465\"\n", 1)
+
+func TestSMTP(t *testing.T) {
+	cfg, err := Parse([]byte(jmapSection + withSMTP + "  [account.jmap]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a := cfg.Accounts[0]; a.SMTP != "smtp.example.org:465" || a.SMTPTLS != "" {
+		t.Errorf("account %+v", a)
+	}
+	for _, mode := range []string{"implicit", "starttls"} {
+		text := strings.Replace(jmapSection+withSMTP, "smtp = \"smtp.example.org:465\"\n", "smtp = \"smtp.example.org:2525\"\nsmtp_tls = \""+mode+"\"\n", 1)
+		if cfg, err := Parse([]byte(text)); err != nil || cfg.Accounts[0].SMTPTLS != mode {
+			t.Errorf("smtp_tls %q: %v", mode, err)
+		}
+	}
+	for name, text := range map[string]string{
+		"no port":            strings.Replace(withSMTP, "smtp.example.org:465", "smtp.example.org", 1),
+		"no host":            strings.Replace(withSMTP, "smtp.example.org:465", ":465", 1),
+		"an unknown TLS":     strings.Replace(withSMTP, "smtp = \"smtp.example.org:465\"\n", "smtp = \"smtp.example.org:465\"\nsmtp_tls = \"none\"\n", 1),
+		"TLS without server": strings.Replace(valid, "imap = \"imap.example.org:993\"\n", "imap = \"imap.example.org:993\"\nsmtp_tls = \"starttls\"\n", 1),
+	} {
+		if _, err := Parse([]byte(text)); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+
+	// A JMAP account that cannot send, and a server for an account that
+	// does not use it, are worth a warning.
+	cfg, err = Parse([]byte("[push]\nallowed_hosts = [\"ntfy.example.org\"]\n" + jmapSection + valid + "  [account.jmap]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := cfg.Warnings(); len(w) != 1 || !strings.Contains(w[0], "cannot send") {
+		t.Errorf("no smtp: %q", w)
+	}
+	cfg, err = Parse([]byte(withSMTP))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := cfg.Warnings(); len(w) != 1 || !strings.Contains(w[0], "only used in JMAP mode") {
+		t.Errorf("smtp without JMAP: %q", w)
+	}
+}
+
 func TestJMAPPushWarnings(t *testing.T) {
-	served := jmapSection + valid + "  [account.jmap]\n"
+	served := jmapSection + withSMTP + "  [account.jmap]\n"
 	cfg, err := Parse([]byte(served))
 	if err != nil {
 		t.Fatal(err)

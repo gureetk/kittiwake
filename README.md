@@ -8,7 +8,7 @@
 <p align="center">An IMAP to JMAP bridge with push, no Google required.</p>
 
 > [!WARNING]
-> Kittiwake is in early development. So far it can watch a mailbox, log the mail that arrives, send wake signals to a mail app, post notifications to ntfy, and serve the mailbox to a JMAP app, with push, where the app can mark, move and delete messages, save drafts and manage folders. Sending mail over JMAP is still to come. This README describes what is being built, and the [roadmap](#roadmap) shows what exists.
+> Kittiwake is in early development. So far it can watch a mailbox, log the mail that arrives, send wake signals to a mail app, post notifications to ntfy, and serve the mailbox to a JMAP app, with push, where the app can mark, move and delete messages, save drafts, manage folders and send mail. This README describes what is being built, and the [roadmap](#roadmap) shows what exists.
 
 ## What it is
 
@@ -72,7 +72,7 @@ Wake and Notify need only the first two parts, and open no listening port.
 - [x] **4. JMAP: read.** Session, folders, message lists and bodies, attachments.
 - [x] **5. JMAP: sync and push.** Incremental changes, encrypted push subscriptions, EventSource.
 - [x] **6. JMAP: write.** Flags, moves, deletes, drafts, folder management.
-- [ ] **7. JMAP: send.** Submission through the provider's SMTP, identities, Sent copies.
+- [x] **7. JMAP: send.** Submission through the provider's SMTP, identities, Sent copies.
 - [ ] **8. Extras and hardening.** Provider-dependent features and a conformance test run.
 
 Planned after that: several accounts under one instance, sign-in through an OpenID Connect provider, and VAPID for push services that require it.
@@ -201,13 +201,13 @@ A few more things to know:
 
 ### JMAP mode
 
-JMAP mode serves the mailbox to a JMAP mail app, such as [Sterna Mail](https://zff.dev/emon/sterna-mail) with a JMAP account. The app can read folders, message lists, search, messages with their attachments, and threads, and it can ask for what has changed since it last looked instead of reading everything again. It can mark messages read or flagged, move them and delete them, save messages it writes, such as drafts with attachments, to a folder, and make, rename, move and delete folders. Each change is made on the mail server at once. New mail, deletions and changes of flags made elsewhere show up within seconds in a watched folder; in other folders within a minute, or for flags within a quarter of an hour. Sending comes in the next step of the roadmap.
+JMAP mode serves the mailbox to a JMAP mail app, such as [Sterna Mail](https://zff.dev/emon/sterna-mail) with a JMAP account. The app can read folders, message lists, search, messages with their attachments, and threads, and it can ask for what has changed since it last looked instead of reading everything again. It can mark messages read or flagged, move them and delete them, save messages it writes, such as drafts with attachments, to a folder, and make, rename, move and delete folders. It can send mail through the provider's submission server, as any of the addresses you allow, and have the sent message filed where it asks, usually in Sent. Each change is made on the mail server at once. New mail, deletions and changes of flags made elsewhere show up within seconds in a watched folder; in other folders within a minute, or for flags within a quarter of an hour.
 
 The app hears of changes by push, so it can stay closed: it subscribes through its UnifiedPush distributor, and Kittiwake posts an encrypted message there each time something it asked about changes. An app that keeps a connection open can use the event source instead, which needs no push server.
 
 JMAP mode listens for plain HTTP on your network. It needs a reverse proxy in front that serves TLS, because JMAP apps refuse a server without it.
 
-1. Add a `[jmap]` section to `kittiwake.toml` with the address to listen on, the `https://` address your proxy serves it at, and where to keep the index and its key, and an `[account.jmap]` section under the account (see [Configuration](#configuration)).
+1. Add a `[jmap]` section to `kittiwake.toml` with the address to listen on, the `https://` address your proxy serves it at, and where to keep the index and its key, and an `[account.jmap]` section under the account, with `smtp` in the account for sending (see [Configuration](#configuration)).
 2. Make the key the index is encrypted with:
 
    ```sh
@@ -232,6 +232,8 @@ JMAP mode listens for plain HTTP on your network. It needs a reverse proxy in fr
 - Push messages are encrypted to keys the app makes, so the push server cannot read them, and they only carry the new state of what changed: no subject, no sender. An app that offers no keys is refused, unless `allow_plaintext_push` is on.
 - A push subscription belongs to the device that made it and is removed with the device. It lasts 30 days at most; apps renew theirs.
 - The app is offered an identity for each address in `addresses`. It can change their names and signatures, and make identities of its own for any address the setting allows; it cannot remove those the setting names. The identity for an address taken out of the setting goes at the next start.
+- Sending goes straight to the provider's submission server, logged in as the mailbox: Kittiwake keeps no queue. The message goes without its Bcc field, from an address of the identity the app chose, and the provider decides whether it accepts it. If the provider refuses a recipient, nothing is sent and the app is told which. If the provider never confirms a message, the app is told that it may have been sent, so check before sending it again.
+- Kittiwake files no copy of a sent message itself: the app does, usually by moving its draft to Sent. A provider that also keeps a copy of what it sends would leave two.
 
 ## Configuration
 
@@ -243,6 +245,8 @@ Configuration is a single TOML file. [`kittiwake.example.toml`](kittiwake.exampl
 | --- | --- |
 | `name` | A label for the account in logs |
 | `imap` | The IMAP server as `host:port`. Kittiwake speaks TLS from the first byte, which is normally port 993; STARTTLS is not supported |
+| `smtp` | The submission server JMAP apps send through, as `host:port`, logged in with the same username and password. Port 465 starts with TLS, any other port must offer STARTTLS, and nothing is sent without one or the other. Optional; without it the account cannot send |
+| `smtp_tls` | `"implicit"` to start with TLS or `"starttls"` to ask for STARTTLS, whatever the port. Only needed for an unusual port |
 | `username` | The login name for the mailbox |
 | `password_file` | A file holding the password alone on one line. A relative path is taken from the folder the configuration file is in |
 | `password_env` | The name of an environment variable holding the password, as an alternative to `password_file` |

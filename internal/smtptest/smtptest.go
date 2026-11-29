@@ -64,6 +64,7 @@ type Server struct {
 	ln    net.Listener
 	creds *tls.Config
 	roots *x509.CertPool
+	cert  *x509.Certificate
 	wg    sync.WaitGroup
 
 	mu         sync.Mutex
@@ -92,6 +93,7 @@ func New(tb testing.TB, opts Options) *Server {
 	}
 	s := &Server{Addr: ln.Addr().String(), opts: opts, ln: ln, rejectTo: map[string]int{}}
 	s.creds, s.roots = credentials(tb)
+	s.cert = s.creds.Certificates[0].Leaf
 	s.wg.Add(1)
 	go s.serve()
 	tb.Cleanup(func() {
@@ -110,6 +112,10 @@ func New(tb testing.TB, opts Options) *Server {
 // TLSConfig returns client settings that trust the server's certificate
 // and nothing else.
 func (s *Server) TLSConfig() *tls.Config { return &tls.Config{RootCAs: s.roots} }
+
+// Certificate returns the server's certificate, for clients that have to
+// trust it along with others.
+func (s *Server) Certificate() *x509.Certificate { return s.cert }
 
 // Messages returns the messages taken so far.
 func (s *Server) Messages() []Message {
