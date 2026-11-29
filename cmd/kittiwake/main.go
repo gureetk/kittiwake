@@ -41,6 +41,7 @@ var version string
 var testOnly struct {
 	tlsConfig *tls.Config   // trusts the test servers' certificates
 	wakeGap   time.Duration // a shorter pause between wake signals
+	pushMerge time.Duration // a shorter wait before telling JMAP clients of a change
 }
 
 func main() {
@@ -108,7 +109,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	)
 	for _, acct := range cfg.Accounts {
 		if acct.JMAPEnabled() && jmapSvc == nil {
-			if jmapSvc, err = newJMAP(cfg, logger); err != nil {
+			if jmapSvc, err = newJMAP(cfg, sender, logger); err != nil {
 				fmt.Fprintf(stderr, "kittiwake: %v\n", err)
 				return 1
 			}

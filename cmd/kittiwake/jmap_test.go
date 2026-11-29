@@ -1,8 +1,12 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/ecdh"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -13,14 +17,18 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/emersion/go-imap/v2"
 
 	"github.com/gureetk/kittiwake/internal/imaptest"
+	"github.com/gureetk/kittiwake/internal/pushtest"
+	"github.com/gureetk/kittiwake/internal/webpush"
 )
 
-// jmapConfig writes a configuration with JMAP mode for one account.
-func jmapConfig(t *testing.T, srv *imaptest.Server) (path, dir string) {
+// jmapConfig writes a configuration with JMAP mode for one account. extra
+// goes before the rest.
+func jmapConfig(t *testing.T, srv *imaptest.Server, extra ...string) (path, dir string) {
 	t.Helper()
 	dir = t.TempDir()
 	password := filepath.Join(dir, "password")
@@ -35,7 +43,7 @@ func jmapConfig(t *testing.T, srv *imaptest.Server) (path, dir string) {
 	listen := ln.Addr().String()
 	ln.Close()
 	path = filepath.Join(dir, "kittiwake.toml")
-	config := fmt.Sprintf(`
+	config := strings.Join(extra, "\n") + fmt.Sprintf(`
 [jmap]
 listen = %q
 public_url = "https://mail.example.org"
@@ -213,5 +221,180 @@ func TestJMAPMode(t *testing.T) {
 	}
 	if !strings.Contains(log, `msg=stopped`) {
 		t.Error("no clean stop")
+	}
+}
+
+// pushSecret is the part of a push address that must stay out of the logs.
+const pushSecret = "/upJmapS3cretTopic?up=1"
+
+// The whole program as a mail app on a phone uses it for push: subscribe
+// with keys for the Email type, read the verification from the push server
+// and send the code back, then hear of new mail, encrypted, and fetch what
+// changed. And the event source, for an app that keeps a connection open.
+func TestJMAPPush(t *testing.T) {
+	srv := imaptest.NewServer(t)
+	srv.DeliverMessage("INBOX", "From: Alice <alice@example.org>\r\nSubject: Hello there\r\nMessage-ID: <1@example.org>\r\n\r\nHi.\r\n")
+	endpoint := pushtest.NewEndpoint(t)
+	trust := srv.TLSConfig()
+	trust.RootCAs.AddCert(endpoint.Certificate())
+	testOnly.tlsConfig = trust
+	testOnly.pushMerge = 50 * time.Millisecond
+	t.Cleanup(func() {
+		testOnly.tlsConfig = nil
+		testOnly.pushMerge = 0
+	})
+	config, _ := jmapConfig(t, srv, fmt.Sprintf("[push]\nallowed_hosts = [%q]\n", endpoint.Host()))
+	if code, _, errs := runCommand(t, "-config", config, "key", "generate"); code != 0 {
+		t.Fatal(errs)
+	}
+	_, password, _ := runCommand(t, "-config", config, "device", "add", "test", "phone")
+	password = strings.TrimSpace(password)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var stderr lockedBuffer
+	exit := make(chan int, 1)
+	go func() { exit <- run(ctx, []string{"-config", config, "-log-level", "debug"}, io.Discard, &stderr) }()
+	var addr string
+	waitFor(t, &stderr, "the JMAP server to start", func(log string) bool {
+		m := regexp.MustCompile(`msg="jmap on" listen=(\S+)`).FindStringSubmatch(log)
+		if m != nil {
+			addr = m[1]
+		}
+		return m != nil
+	})
+	waitFor(t, &stderr, "the first sweep", func(log string) bool { return strings.Contains(log, `msg="index ready"`) })
+
+	api := func(calls string) []any {
+		t.Helper()
+		req, _ := http.NewRequest("POST", "http://"+addr+"/jmap/api", strings.NewReader(
+			`{"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"],"methodCalls":`+calls+`}`))
+		req.SetBasicAuth(imaptest.Username, password)
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var out map[string]any
+		json.NewDecoder(res.Body).Decode(&out)
+		resp, _ := out["methodResponses"].([]any)
+		if len(resp) == 0 {
+			t.Fatalf("no responses: %v", out)
+		}
+		return resp[0].([]any)
+	}
+	account := ""
+	req, _ := http.NewRequest("GET", "http://"+addr+"/.well-known/jmap", nil)
+	req.SetBasicAuth(imaptest.Username, password)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var session map[string]any
+	json.NewDecoder(res.Body).Decode(&session)
+	res.Body.Close()
+	for id := range session["accounts"].(map[string]any) {
+		account = id
+	}
+	emailState := func() string {
+		r := api(`[["Email/get",{"accountId":"` + account + `","ids":[]},"g"]]`)
+		return r[1].(map[string]any)["state"].(string)
+	}
+
+	// The phone's keys, sent padded, as some apps do.
+	device, err := ecdh.P256().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth := make([]byte, 16)
+	rand.Read(auth)
+	r := api(`[["PushSubscription/set",{"create":{"s1":{"deviceClientId":"phone-app","url":"` + endpoint.Address(pushSecret) +
+		`","types":["Email"],"keys":{"p256dh":"` + base64.URLEncoding.EncodeToString(device.PublicKey().Bytes()) +
+		`","auth":"` + base64.URLEncoding.EncodeToString(auth) + `"}}}},"c"]]`)
+	created, _ := r[1].(map[string]any)["created"].(map[string]any)
+	if created["s1"] == nil {
+		t.Fatalf("not subscribed: %v", r)
+	}
+	id := created["s1"].(map[string]any)["id"].(string)
+
+	read := func(n int) map[string]any {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for len(endpoint.Requests()) < n {
+			if time.Now().After(deadline) {
+				t.Fatalf("push message %d did not arrive; log:\n%s", n, stderr.String())
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		got := endpoint.Requests()[n-1]
+		if got.Header.Get("Content-Encoding") != "aes128gcm" || got.Header.Get("TTL") == "" {
+			t.Errorf("push message %d headers %v", n, got.Header)
+		}
+		plain, err := webpush.Decrypt(device, auth, []byte(got.Body))
+		if err != nil {
+			t.Fatalf("push message %d: %v", n, err)
+		}
+		var msg map[string]any
+		if err := json.Unmarshal(plain, &msg); err != nil {
+			t.Fatal(err)
+		}
+		return msg
+	}
+	verification := read(1)
+	if verification["@type"] != "PushVerification" || verification["pushSubscriptionId"] != id {
+		t.Fatalf("verification %v", verification)
+	}
+	r = api(`[["PushSubscription/set",{"update":{"` + id + `":{"verificationCode":"` + verification["verificationCode"].(string) + `"}}},"c"]]`)
+	if updated, _ := r[1].(map[string]any)["updated"].(map[string]any); updated == nil {
+		t.Fatalf("verification refused: %v", r)
+	}
+
+	// The event source, open until the first change.
+	events, err := http.NewRequest("GET", "http://"+addr+"/jmap/eventsource?types=Email&closeafter=state&ping=0", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events.SetBasicAuth(imaptest.Username, password)
+	stream, err := http.DefaultClient.Do(events)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Body.Close()
+	streamed := make(chan string, 1)
+	go func() {
+		body, _ := io.ReadAll(bufio.NewReader(stream.Body))
+		streamed <- string(body)
+	}()
+
+	before := emailState()
+	srv.DeliverMessage("INBOX", "From: Bob <bob@example.org>\r\nSubject: Second one\r\nMessage-ID: <2@example.org>\r\n\r\nHi.\r\n")
+	change := read(2)
+	changed, _ := change["changed"].(map[string]any)[account].(map[string]any)
+	if change["@type"] != "StateChange" || len(changed) != 1 || changed["Email"] == nil || changed["Email"] == before {
+		t.Fatalf("state change %v", change)
+	}
+	r = api(`[["Email/changes",{"accountId":"` + account + `","sinceState":"` + before + `"},"c"]]`)
+	if got := r[1].(map[string]any); len(got["created"].([]any)) != 1 || got["newState"] != changed["Email"] {
+		t.Errorf("Email/changes after the push: %v", got)
+	}
+
+	select {
+	case body := <-streamed:
+		if !strings.Contains(body, "event: state") || !strings.Contains(body, changed["Email"].(string)) {
+			t.Errorf("event stream %q", body)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the event stream did not end after its state event")
+	}
+
+	cancel()
+	if code := <-exit; code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	log := stderr.String()
+	for _, private := range []string{password, imaptest.Password, "upJmapS3cretTopic", verification["verificationCode"].(string), "Second one"} {
+		if strings.Contains(log, private) {
+			t.Errorf("the log holds %q", private)
+		}
 	}
 }

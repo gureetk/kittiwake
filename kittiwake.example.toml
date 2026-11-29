@@ -6,7 +6,9 @@
 [push]
 # The hosts Kittiwake may post push messages to, each as a name or address
 # with an optional port (443 if left out). Anything else is refused, so with
-# nothing listed no push message leaves at all.
+# nothing listed no push message leaves at all. In JMAP mode, list the push
+# server your apps use too: an app can only subscribe to push through one
+# that is listed here.
 allowed_hosts = ["ntfy.example.org"]
 
 # The JMAP server, for accounts with an [account.jmap] section. Leave this out
@@ -25,6 +27,10 @@ allowed_hosts = ["ntfy.example.org"]
 # #   kittiwake -config kittiwake.toml key generate
 # index_key_file = "/etc/kittiwake/index.key"
 # # index_key_env = "KITTIWAKE_INDEX_KEY"
+# # Push messages to apps are encrypted to keys each app gives. An app that
+# # gives none is refused, unless this is true; its messages then pass the
+# # push server unencrypted. They only say that something changed.
+# allow_plaintext_push = false
 
 [[account]]
 # A short label for logs: a-z, 0-9, hyphen and underscore.

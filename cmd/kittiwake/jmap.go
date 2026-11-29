@@ -16,7 +16,9 @@ import (
 	"github.com/gureetk/kittiwake/internal/imapread"
 	"github.com/gureetk/kittiwake/internal/jmap"
 	"github.com/gureetk/kittiwake/internal/jmapmail"
+	"github.com/gureetk/kittiwake/internal/jmappush"
 	"github.com/gureetk/kittiwake/internal/mailsync"
+	"github.com/gureetk/kittiwake/internal/push"
 	"github.com/gureetk/kittiwake/internal/store"
 )
 
@@ -45,14 +47,15 @@ type jmapService struct {
 	index    *store.Store
 	readers  []*imapread.Reader
 	syncers  map[string]*mailsync.Syncer // by account name
+	pusher   *jmappush.Pusher
 	listener net.Listener
 	http     *http.Server
 }
 
 // newJMAP sets up JMAP mode for the accounts that have it, and starts
 // listening, so that a port in use shows at start-up. Nothing is served
-// until run.
-func newJMAP(cfg *config.Config, logger *slog.Logger) (*jmapService, error) {
+// until run. Push messages for JMAP clients go out through sender.
+func newJMAP(cfg *config.Config, sender *push.Sender, logger *slog.Logger) (*jmapService, error) {
 	svc := &jmapService{syncers: make(map[string]*mailsync.Syncer)}
 	var err error
 	if svc.index, err = openIndex(cfg); err != nil {
@@ -103,6 +106,13 @@ func newJMAP(cfg *config.Config, logger *slog.Logger) (*jmapService, error) {
 		return nil, err
 	}
 	jmapmail.Register(server)
+	svc.pusher, err = jmappush.New(jmappush.Options{
+		Server: server, Accounts: accounts, Sender: sender,
+		AllowPlaintext: cfg.JMAP.AllowPlaintextPush, Logger: logger, Merge: testOnly.pushMerge,
+	})
+	if err != nil {
+		return nil, err
+	}
 	if svc.listener, err = net.Listen("tcp", cfg.JMAP.Listen); err != nil {
 		return nil, fmt.Errorf("jmap: %w", err)
 	}
@@ -116,8 +126,9 @@ func newJMAP(cfg *config.Config, logger *slog.Logger) (*jmapService, error) {
 	return svc, nil
 }
 
-// run serves JMAP and keeps the index up to date until ctx is cancelled,
-// then stops serving, waiting a moment for requests under way.
+// run serves JMAP, keeps the index up to date and tells clients of
+// changes until ctx is cancelled, then stops serving, waiting a moment for
+// requests under way.
 func (svc *jmapService) run(ctx context.Context, logger *slog.Logger) {
 	done := make(chan struct{})
 	for _, s := range svc.syncers {
@@ -126,6 +137,13 @@ func (svc *jmapService) run(ctx context.Context, logger *slog.Logger) {
 			done <- struct{}{}
 		}()
 	}
+	pushed := make(chan struct{})
+	go func() {
+		// It also ends the event streams, which shutting the server down
+		// would otherwise wait for.
+		svc.pusher.Run(ctx)
+		close(pushed)
+	}()
 	served := make(chan error, 1)
 	go func() { served <- svc.http.Serve(svc.listener) }()
 	logger.Info("jmap on", "listen", svc.listener.Addr().String(), "accounts", len(svc.syncers))
@@ -146,6 +164,7 @@ func (svc *jmapService) run(ctx context.Context, logger *slog.Logger) {
 	for range svc.syncers {
 		<-done
 	}
+	<-pushed
 }
 
 // trigger asks for a folder's index to be brought up to date, as when its
