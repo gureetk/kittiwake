@@ -100,6 +100,86 @@ func TestWakeAddress(t *testing.T) {
 	}
 }
 
+func TestParseNotify(t *testing.T) {
+	tests := []struct {
+		name    string
+		notify  string
+		enabled bool
+		content string
+		token   bool
+	}{
+		{"no section", "", false, "", false},
+		{"section with a file", "[account.notify]\nurl_file = \"personal.ntfy-url\"\n", true, "none", false},
+		{"section with a variable", "[account.notify]\nurl_env = \"NTFY_URL\"\n", true, "none", false},
+		{"switched on", "[account.notify]\nenabled = true\nurl_file = \"personal.ntfy-url\"\n", true, "none", false},
+		{"switched off", "[account.notify]\nenabled = false\nurl_file = \"personal.ntfy-url\"\n", false, "", false},
+		{"switched off and left empty", "[account.notify]\nenabled = false\n", false, "", false},
+		{"switched off with a mistake in it", "[account.notify]\nenabled = false\ncontent = \"everything\"\n", false, "everything", false},
+		{"showing nothing", "[account.notify]\nurl_file = \"u\"\ncontent = \"none\"\n", true, "none", false},
+		{"showing the sender", "[account.notify]\nurl_file = \"u\"\ncontent = \"sender\"\n", true, "sender", false},
+		{"showing sender and subject", "[account.notify]\nurl_file = \"u\"\ncontent = \"sender+subject\"\n", true, "sender+subject", false},
+		{"token in a file", "[account.notify]\nurl_file = \"u\"\ntoken_file = \"personal.ntfy-token\"\n", true, "none", true},
+		{"token in a variable", "[account.notify]\nurl_file = \"u\"\ntoken_env = \"NTFY_TOKEN\"\n", true, "none", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, err := Parse([]byte(valid + tt.notify))
+			if err != nil {
+				t.Fatal(err)
+			}
+			acct := cfg.Accounts[0]
+			if got := acct.NotifyEnabled(); got != tt.enabled {
+				t.Errorf("NotifyEnabled() = %v, want %v", got, tt.enabled)
+			}
+			if acct.Notify == nil {
+				return
+			}
+			if got := acct.Notify.Content; got != tt.content {
+				t.Errorf("content = %q, want %q", got, tt.content)
+			}
+			if tt.enabled && acct.Notify.Level().String() != tt.content {
+				t.Errorf("Level() = %v, want %s", acct.Notify.Level(), tt.content)
+			}
+			if got := acct.Notify.HasToken(); got != tt.token {
+				t.Errorf("HasToken() = %v, want %v", got, tt.token)
+			}
+		})
+	}
+}
+
+func TestNotifyAddressAndToken(t *testing.T) {
+	dir := t.TempDir()
+	urlFile, tokenFile := filepath.Join(dir, "ntfy-url"), filepath.Join(dir, "ntfy-token")
+	if err := os.WriteFile(urlFile, []byte("https://ntfy.example.org/mail\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tokenFile, []byte("tk_fromafile\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KITTIWAKE_TEST_NTFY_URL", "https://ntfy.example.org/other")
+	t.Setenv("KITTIWAKE_TEST_NTFY_TOKEN", "tk_fromavariable")
+
+	tests := []struct {
+		notify             Notify
+		wantURL, wantToken string
+	}{
+		{Notify{URLFile: urlFile, TokenFile: tokenFile}, "https://ntfy.example.org/mail", "tk_fromafile"},
+		{Notify{URLEnv: "KITTIWAKE_TEST_NTFY_URL", TokenEnv: "KITTIWAKE_TEST_NTFY_TOKEN"}, "https://ntfy.example.org/other", "tk_fromavariable"},
+	}
+	for _, tt := range tests {
+		if got, err := tt.notify.Address(); err != nil || got != tt.wantURL {
+			t.Errorf("Address() = %q, %v, want %q", got, err, tt.wantURL)
+		}
+		if got, err := tt.notify.Token(); err != nil || got != tt.wantToken {
+			t.Errorf("Token() = %q, %v, want %q", got, err, tt.wantToken)
+		}
+	}
+
+	if _, err := (Notify{URLFile: filepath.Join(dir, "missing")}).Address(); err == nil {
+		t.Error("no error for an address file that is missing")
+	}
+}
+
 func TestExampleFileIsValid(t *testing.T) {
 	if _, err := Load(filepath.Join("..", "..", "kittiwake.example.toml")); err != nil {
 		t.Fatal(err)
@@ -132,6 +212,17 @@ func TestParseRejects(t *testing.T) {
 		{"wake without an address", valid + "[account.wake]\n", "wake: one of url_file or url_env is required"},
 		{"wake with two addresses", valid + "[account.wake]\nurl_file = \"a\"\nurl_env = \"B\"\n", "wake: set only one of"},
 		{"wake with a bad variable name", valid + "[account.wake]\nurl_env = \"WAKE URL\"\n", "wake: url_env is not a valid"},
+		{"unknown notify setting", valid + "[account.notify]\nurl_file = \"u\"\npriority = 5\n", "unknown setting: account.notify.priority"},
+		{"notify with the address written in", valid + "[account.notify]\nurl = \"https://ntfy.example.org/mail\"\n", "unknown setting: account.notify.url"},
+		{"notify with the token written in", valid + "[account.notify]\nurl_file = \"u\"\ntoken = \"tk_s3cret\"\n", "unknown setting: account.notify.token"},
+		{"notify without an address", valid + "[account.notify]\n", "notify: one of url_file or url_env is required"},
+		{"notify with two addresses", valid + "[account.notify]\nurl_file = \"a\"\nurl_env = \"B\"\n", "notify: set only one of url_file and url_env"},
+		{"notify with a bad variable name", valid + "[account.notify]\nurl_env = \"NTFY URL\"\n", "notify: url_env is not a valid"},
+		{"notify with two tokens", valid + "[account.notify]\nurl_file = \"u\"\ntoken_file = \"a\"\ntoken_env = \"B\"\n", "notify: set only one of token_file and token_env"},
+		{"notify with a bad token variable name", valid + "[account.notify]\nurl_file = \"u\"\ntoken_env = \"NTFY-TOKEN\"\n", "notify: token_env is not a valid"},
+		{"notify with unknown content", valid + "[account.notify]\nurl_file = \"u\"\ncontent = \"everything\"\n", `notify: content: it must be "none", "sender" or "sender+subject"`},
+		{"notify with content in capitals", valid + "[account.notify]\nurl_file = \"u\"\ncontent = \"Sender\"\n", "notify: content: it must be"},
+		{"notify with content of the wrong type", valid + "[account.notify]\nurl_file = \"u\"\ncontent = true\n", "content"},
 		{"allowed host with a scheme", "[push]\nallowed_hosts = [\"https://ntfy.example.org\"]\n" + valid, "push: allowed_hosts"},
 		{"allowed host with a wildcard", "[push]\nallowed_hosts = [\"*.example.org\"]\n" + valid, "wildcards are not supported"},
 		{"empty allowed host", "[push]\nallowed_hosts = [\"\"]\n" + valid, "push: allowed_hosts"},
@@ -205,7 +296,8 @@ func TestLoadResolvesSecretFilesNextToTheConfiguration(t *testing.T) {
 	}
 	for _, tt := range tests {
 		content := fmt.Sprintf("[[account]]\nname = \"personal\"\nimap = \"imap.example.org:993\"\n"+
-			"username = \"me@example.org\"\npassword_file = %q\n[account.wake]\nurl_file = %q\n", tt.setting, tt.setting)
+			"username = \"me@example.org\"\npassword_file = %q\n[account.wake]\nurl_file = %q\n"+
+			"[account.notify]\nurl_file = %q\ntoken_file = %q\n", tt.setting, tt.setting, tt.setting, tt.setting)
 		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -218,6 +310,12 @@ func TestLoadResolvesSecretFilesNextToTheConfiguration(t *testing.T) {
 		}
 		if got := cfg.Accounts[0].Wake.URLFile; got != tt.want {
 			t.Errorf("wake url_file %q became %q, want %q", tt.setting, got, tt.want)
+		}
+		if got := cfg.Accounts[0].Notify.URLFile; got != tt.want {
+			t.Errorf("notify url_file %q became %q, want %q", tt.setting, got, tt.want)
+		}
+		if got := cfg.Accounts[0].Notify.TokenFile; got != tt.want {
+			t.Errorf("notify token_file %q became %q, want %q", tt.setting, got, tt.want)
 		}
 	}
 }
@@ -345,5 +443,17 @@ func TestWarnsAboutWorldReadableSecret(t *testing.T) {
 	cfg.Accounts[0].Wake = &Wake{URLFile: wakeFile}
 	if w := cfg.Warnings(); len(w) != 2 || !strings.Contains(w[1], wakeFile) {
 		t.Errorf("warnings = %q, want a second one about the wake address file", w)
+	}
+
+	// So are the address notifications go to and the token that goes with it.
+	cfg.Accounts[0].Wake = nil
+	cfg.Accounts[0].Notify = &Notify{URLFile: wakeFile, TokenFile: path}
+	if w := cfg.Warnings(); len(w) != 3 || !strings.Contains(w[1], wakeFile) || !strings.Contains(w[2], path) {
+		t.Errorf("warnings = %q, want one each about the password, the notification address and the token", w)
+	}
+	off := false
+	cfg.Accounts[0].Notify.Enabled = &off
+	if w := cfg.Warnings(); len(w) != 1 {
+		t.Errorf("warnings = %q, want only the one about the password once notifications are off", w)
 	}
 }

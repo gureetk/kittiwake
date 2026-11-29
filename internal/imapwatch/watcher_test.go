@@ -570,10 +570,18 @@ func TestSendsOnlyReadOnlyCommands(t *testing.T) {
 
 func TestLogsCarryNoCredentialsOrMailContent(t *testing.T) {
 	srv := imaptest.NewServer(t)
-	r := watch(t, srv, func(w *Watcher) { w.retry.slowMin, w.retry.slowMax = 10*time.Millisecond, 10*time.Millisecond })
+	r := prepare(t, srv)
+	r.opts.Details = 5 // so that the watcher has mail content to give away
+	r.start(func(w *Watcher) { w.retry.slowMin, w.retry.slowMax = 10*time.Millisecond, 10*time.Millisecond })
 	idling(t, srv, 1)
 	srv.Deliver("INBOX")
+	if e := r.next(); len(e.Messages) != 1 || e.Messages[0].Subject != "Test message" {
+		t.Fatalf("the message was not described:%s", show(e.Messages))
+	}
+	srv.RefuseDetails(true)
+	srv.Deliver("INBOX")
 	r.collect(1)
+	r.logged("would not say who new mail is from")
 
 	// A lost connection and a rejected login, to get every kind of message.
 	srv.SetPassword("something else")
@@ -585,7 +593,7 @@ func TestLogsCarryNoCredentialsOrMailContent(t *testing.T) {
 	r.stop()
 
 	logs := r.logs.String()
-	for _, private := range []string{imaptest.Password, imaptest.Username, "sender@example.org", "Test message"} {
+	for _, private := range []string{imaptest.Password, imaptest.Username, "sender@example.org", "Sender", "Test message"} {
 		if strings.Contains(logs, private) {
 			t.Errorf("the log contains %q", private)
 		}
@@ -662,6 +670,7 @@ func TestNewChecksItsOptions(t *testing.T) {
 		"no password source":   func(o *Options) { o.Password = nil },
 		"no folder":            func(o *Options) { o.Folder = "" },
 		"no event handler":     func(o *Options) { o.OnEvent = nil },
+		"negative details":     func(o *Options) { o.Details = -1 },
 	}
 	for name, breakIt := range tests {
 		opts := good

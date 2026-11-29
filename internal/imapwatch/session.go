@@ -1,11 +1,13 @@
 package imapwatch
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
 	"math"
+	"mime"
 	"net"
 	"slices"
 	"strings"
@@ -54,6 +56,7 @@ func (w *Watcher) session(ctx context.Context) (uptime time.Duration, err error)
 			Mailbox: s.onMailbox,
 			Expunge: s.onExpunge,
 		},
+		WordDecoder: &mime.WordDecoder{CharsetReader: charsetReader},
 	})
 	defer s.client.Close()
 
@@ -212,8 +215,8 @@ func (s *session) startFrom(data *imap.SelectData) error {
 		}
 		last = highestUID(found)
 	}
-	w.primed, w.uidValidity, w.lastUID = true, data.UIDValidity, last
-	w.emit(Resync, nil)
+	w.primed, w.uidValidity, w.lastUID, w.undescribed = true, data.UIDValidity, last, 0
+	w.emit(Resync, nil, nil)
 	return nil
 }
 
@@ -252,12 +255,83 @@ func (s *session) report() error {
 	if len(uids) == 0 {
 		return nil
 	}
-	w.lastUID = imap.UID(uids[len(uids)-1])
+	newest := imap.UID(uids[len(uids)-1])
+
+	var messages []Message
+	if len(uids) <= w.opts.Details && imap.UID(uids[0]) > w.undescribed {
+		messages, err = s.describe(uids)
+		if err != nil {
+			// The connection is gone, and with it this attempt: the same
+			// messages are found again once it is back. Describing them is
+			// not tried a second time, though. If it is what broke the
+			// connection, trying again would break the next one as well,
+			// and no mail would ever be reported from then on.
+			w.undescribed = newest
+			return err
+		}
+	}
+
+	w.lastUID = newest
 	if more {
 		s.signal()
 	}
-	w.emit(NewMail, uids)
+	w.emit(NewMail, uids, messages)
 	return nil
+}
+
+// describe asks the server who the given messages are from and what their
+// subjects are.
+//
+// A server that refuses is not an error: the mail is then reported without
+// a description, which is better than not reporting it.
+func (s *session) describe(uids []uint32) ([]Message, error) {
+	var set imap.UIDSet
+	for _, uid := range uids {
+		set.AddNum(imap.UID(uid))
+	}
+
+	var fetched []*imapclient.FetchMessageBuffer
+	err := s.do("reading who new mail is from", func() (err error) {
+		fetched, err = s.client.Fetch(set, &imap.FetchOptions{UID: true, Envelope: true}).Collect()
+		return err
+	})
+	var refused *serverError
+	switch {
+	case err == nil:
+	case errors.As(err, &refused) && refused.kind != imap.StatusResponseTypeBye:
+		s.w.log.Warn("the server would not say who new mail is from, so it is reported without that", "error", err)
+		if refused.text != "" {
+			s.w.log.Debug("server response", "text", refused.text)
+		}
+		return nil, nil
+	case refused != nil || errors.Is(err, errNoAnswer):
+		return nil, err
+	default:
+		// What is left comes from the client library, which was reading
+		// about a message when it failed. Its account of what went wrong
+		// may quote a piece of what it read, and mail content has no place
+		// in a log, so the account is not passed on.
+		return nil, errors.New("the connection failed while reading who new mail is from")
+	}
+
+	messages := make([]Message, 0, len(fetched))
+	for _, data := range fetched {
+		if data.Envelope == nil || !slices.Contains(uids, uint32(data.UID)) {
+			continue
+		}
+		m := Message{UID: uint32(data.UID), Subject: readable(data.Envelope.Subject)}
+		for _, from := range data.Envelope.From {
+			// An entry without an address marks the start or the end of a
+			// named group of addresses.
+			if address := from.Addr(); address != "" {
+				m.FromName, m.FromAddress = readable(from.Name), readable(address)
+				break
+			}
+		}
+		messages = append(messages, m)
+	}
+	slices.SortFunc(messages, func(a, b Message) int { return cmp.Compare(a.UID, b.UID) })
+	return messages, nil
 }
 
 // search returns the UIDs in the folder that fall within set.
@@ -446,7 +520,7 @@ func (s *session) do(action string, fn func() error) error {
 	watchdog := time.AfterFunc(timeout, func() { s.conn.Close() })
 	err := fn()
 	if !watchdog.Stop() {
-		return fmt.Errorf("no answer from the server within %s while %s", timeout, action)
+		return fmt.Errorf("%w within %s while %s", errNoAnswer, timeout, action)
 	}
 	if err == nil {
 		return nil
@@ -469,6 +543,9 @@ func (s *session) do(action string, fn func() error) error {
 		return fmt.Errorf("%s: %w", action, err)
 	}
 }
+
+// errNoAnswer starts the error for a server that took too long to answer.
+var errNoAnswer = errors.New("no answer from the server")
 
 // gone reports whether the connection has ended. An exchange can fail an
 // instant before the client library marks its connection as closed, so gone

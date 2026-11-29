@@ -5,6 +5,10 @@
 // the connection is lost it reconnects with backoff and reports whatever
 // arrived in the meantime. It opens the folder read-only and never changes
 // the mailbox.
+//
+// A Watcher reports that mail has arrived and nothing more, unless it is
+// asked to say who the mail is from and what its subject is. See
+// Options.Details.
 package imapwatch
 
 import (
@@ -66,6 +70,50 @@ type Event struct {
 	// UIDs lists the new messages, oldest first. It is empty for a Resync
 	// and never empty for NewMail.
 	UIDs []uint32
+
+	// Messages says who the new messages are from and what their subjects
+	// are, oldest first. It is only filled in when Options.Details asks for
+	// it, and may then still be empty or cover only some of the UIDs: a
+	// server can refuse to say, and a message can be gone again before it is
+	// looked at.
+	Messages []Message
+}
+
+// Message is what a watcher has read of one new message.
+//
+// It is mail content, which must stay out of logs. A Message that gets
+// printed, logged or written out as JSON, alone or as part of an Event,
+// therefore shows its UID and nothing else. Code that needs the content
+// reads the fields.
+type Message struct {
+	UID uint32
+
+	// FromName and FromAddress are the display name and the address of the
+	// message's author, the first one if it names several. Either may be
+	// empty. The name is whatever the sender chose to call itself.
+	FromName    string
+	FromAddress string
+
+	// Subject is the subject line, or empty if the message has none.
+	//
+	// A name or subject written in a character set the watcher cannot read
+	// is left empty as well.
+	Subject string
+}
+
+// String returns the UID alone. See Message.
+func (m Message) String() string { return fmt.Sprintf("message %d", m.UID) }
+
+// GoString returns the UID alone. See Message.
+func (m Message) GoString() string { return m.String() }
+
+// LogValue returns the UID alone. See Message.
+func (m Message) LogValue() slog.Value { return slog.GroupValue(slog.Uint64("uid", uint64(m.UID))) }
+
+// MarshalJSON returns the UID alone. See Message. Loggers that write JSON
+// use it for a Message inside something else, where LogValue is not asked.
+func (m Message) MarshalJSON() ([]byte, error) {
+	return fmt.Appendf(nil, `{"uid":%d}`, m.UID), nil
 }
 
 // Options configures a Watcher.
@@ -89,6 +137,16 @@ type Options struct {
 	// OnEvent is called with each event, on the watcher's own goroutine.
 	// The folder is not checked again until it returns.
 	OnEvent func(Event)
+
+	// Details is the largest number of messages arriving together that the
+	// watcher describes in Event.Messages. A larger batch is reported by
+	// its UIDs alone.
+	//
+	// Zero, the default, means the watcher reads nothing of any message.
+	// Otherwise it asks the server for the envelope of each new message:
+	// the summary of its header that says who it is from and what it is
+	// about. It never asks for the text of a message.
+	Details int
 
 	// Logger receives connection and error messages. They carry the account
 	// label, the folder and message counts, and never mail content,
@@ -121,6 +179,10 @@ type Watcher struct {
 	primed      bool
 	uidValidity uint32
 	lastUID     imap.UID // the highest UID seen so far; anything above is new
+
+	// undescribed is the highest UID the watcher has given up describing.
+	// See session.report.
+	undescribed imap.UID
 }
 
 // New checks opts and returns a Watcher. Nothing connects until Run.
@@ -137,6 +199,8 @@ func New(opts Options) (*Watcher, error) {
 		return nil, errors.New("imapwatch: no folder")
 	case opts.OnEvent == nil:
 		return nil, errors.New("imapwatch: no event handler")
+	case opts.Details < 0:
+		return nil, errors.New("imapwatch: a negative number of messages to describe")
 	}
 
 	logger := opts.Logger
@@ -203,12 +267,13 @@ func (w *Watcher) logFailure(err error, uptime, delay time.Duration) {
 }
 
 // emit hands an event to the handler.
-func (w *Watcher) emit(kind Kind, uids []uint32) {
+func (w *Watcher) emit(kind Kind, uids []uint32, messages []Message) {
 	w.opts.OnEvent(Event{
 		Kind:        kind,
 		Account:     w.opts.Account,
 		Folder:      w.opts.Folder,
 		UIDValidity: w.uidValidity,
 		UIDs:        uids,
+		Messages:    messages,
 	})
 }
