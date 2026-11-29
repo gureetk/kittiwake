@@ -73,13 +73,13 @@ Wake and Notify need only the first two parts, and open no listening port.
 - [x] **5. JMAP: sync and push.** Incremental changes, encrypted push subscriptions, EventSource.
 - [x] **6. JMAP: write.** Flags, moves, deletes, drafts, folder management.
 - [x] **7. JMAP: send.** Submission through the provider's SMTP, identities, Sent copies.
-- [ ] **8. Extras and hardening.** Provider-dependent features and a conformance test run.
+- [ ] **8. Extras and hardening.** Search snippets, quotas, mailbox queries and push for every type are done, as is an example service unit. A run of the JMAP conformance tests against a live server, and extras such as vacation responses, Sieve filters and contacts, are still to come.
 
 Planned after that: several accounts under one instance, sign-in through an OpenID Connect provider, and VAPID for push services that require it.
 
 ## Trying it
 
-What exists so far is the watcher, Wake mode and Notify mode. Kittiwake logs in to your mailbox, waits for mail, and writes a log line for each new message. It opens folders read-only and changes nothing in the mailbox. With Wake mode switched on, it also tells your mail app to check for mail, and with Notify mode switched on, it posts a notification for the ntfy app to show.
+Kittiwake logs in to your mailbox, waits for mail, and writes a log line for each new message. On its own it opens folders read-only and changes nothing in the mailbox. With Wake mode switched on, it also tells your mail app to check for mail, with Notify mode switched on, it posts a notification for the ntfy app to show, and in JMAP mode it serves the mailbox to a JMAP mail app, which can then change and send mail.
 
 You need [Go](https://go.dev/dl/) 1.26 or newer.
 
@@ -109,6 +109,8 @@ level=INFO msg="kittiwake started" version=… folders=1
 level=INFO msg=watching account=personal folder=INBOX messages=42 capabilities="IDLE IMAP4rev1 ..."
 level=INFO msg="new mail" account=personal folder=INBOX count=1 first_uid=4321 last_uid=4321
 ```
+
+To run it as a service, [`contrib/kittiwake.service`](contrib/kittiwake.service) is an example systemd unit that gives Kittiwake its own user, a private state directory for the index, and nothing else it does not need.
 
 Logs name accounts, folders and message numbers, and never contain mail content, addresses or passwords. `-log-level debug` adds more detail, including a server's own wording when it turns a request down, which is the one place text from outside Kittiwake appears.
 
