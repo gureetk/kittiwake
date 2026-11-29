@@ -89,6 +89,7 @@ func Register(s *jmap.Server) {
 	s.Register("Email/changes", jmap.CapMail, changes(store.TypeEmail, false))
 	s.Register("Thread/changes", jmap.CapMail, changes(store.TypeThread, false))
 	s.Register("Email/queryChanges", jmap.CapMail, emailQueryChanges)
+	s.Register("SearchSnippet/get", jmap.CapMail, func(ctx context.Context, c *jmap.Call) (any, error) { return searchSnippetGet(ctx, c, limits) })
 	s.Register("Email/set", jmap.CapMail, func(ctx context.Context, c *jmap.Call) (any, error) { return emailSet(ctx, c, limits) })
 	s.Register("Email/import", jmap.CapMail, func(ctx context.Context, c *jmap.Call) (any, error) { return emailImport(ctx, c, limits) })
 	s.Register("Email/copy", jmap.CapMail, emailCopy)

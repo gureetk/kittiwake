@@ -356,17 +356,23 @@ var (
 
 // preview makes the short plain text a client shows in a list of messages.
 func preview(text string, isHTML bool) string {
-	if isHTML {
-		text = hiddenHTML.ReplaceAllString(text, " ")
-		text = htmlTag.ReplaceAllString(text, " ")
-		text = html.UnescapeString(text)
-	}
-	text = strings.TrimSpace(whitespace.ReplaceAllString(text, " "))
+	text = plainText(text, isHTML)
 	if utf8.RuneCountInString(text) > previewLength {
 		runes := []rune(text)
 		text = string(runes[:previewLength])
 	}
 	return text
+}
+
+// plainText turns a text or HTML part into one line of plain text, without
+// what HTML hides and with every run of white space a single space.
+func plainText(text string, isHTML bool) string {
+	if isHTML {
+		text = hiddenHTML.ReplaceAllString(text, " ")
+		text = htmlTag.ReplaceAllString(text, " ")
+		text = html.UnescapeString(text)
+	}
+	return strings.TrimSpace(whitespace.ReplaceAllString(text, " "))
 }
 
 // contentDisposition is the header that makes a download save under a name.
