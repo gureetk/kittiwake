@@ -15,6 +15,7 @@ import (
 	"log"
 	"net"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -61,6 +62,17 @@ type Server struct {
 	gate     chan struct{} // not nil while the server is held
 	muted    bool
 	details  detailMode
+
+	// folders lists the folders, with what the in-memory mailbox cannot
+	// say about them itself. See session.List.
+	folders map[string]*folder
+	hidden  map[string]bool // left out of LIST answers
+}
+
+// folder is what the server remembers about a folder for listing it.
+type folder struct {
+	specialUse []imap.MailboxAttr
+	subscribed bool
 }
 
 // detailMode is what the server does when asked about a message.
@@ -72,14 +84,29 @@ const (
 	dropOnDetails
 )
 
+// Option changes how a Server behaves from the start.
+type Option func(*imapserver.Options)
+
+// WithCaps makes the server advertise extensions beyond IMAP4rev1, such as
+// LIST-EXTENDED or SPECIAL-USE, and support them where the library can.
+func WithCaps(caps ...imap.Cap) Option {
+	return func(o *imapserver.Options) {
+		o.Caps = imap.CapSet{imap.CapIMAP4rev1: {}}
+		for _, c := range caps {
+			o.Caps[c] = struct{}{}
+		}
+	}
+}
+
 // NewServer starts a server that stops when the test ends.
-func NewServer(tb testing.TB) *Server {
+func NewServer(tb testing.TB, options ...Option) *Server {
 	tb.Helper()
 	s := &Server{
 		tb:       tb,
 		creds:    newCredentials(tb),
 		user:     imapmemserver.NewUser(Username, Password),
 		password: Password,
+		folders:  map[string]*folder{"INBOX": {}},
 	}
 	if err := s.user.Create("INBOX", nil); err != nil {
 		tb.Fatal(err)
@@ -90,13 +117,17 @@ func NewServer(tb testing.TB) *Server {
 		tb.Fatal(err)
 	}
 	s.ln = ln
-	s.imap = imapserver.New(&imapserver.Options{
+	opts := &imapserver.Options{
 		NewSession: func(*imapserver.Conn) (imapserver.Session, *imapserver.GreetingData, error) {
 			return &session{srv: s}, nil, nil
 		},
 		Logger:      log.New(io.Discard, "", 0),
 		DebugWriter: &s.wire,
-	})
+	}
+	for _, o := range options {
+		o(opts)
+	}
+	s.imap = imapserver.New(opts)
 	// Connections are tracked beneath TLS, so that DropConnections can cut
 	// them the way a network failure would.
 	go s.imap.Serve(tls.NewListener(&trackingListener{Listener: ln, srv: s}, s.creds.server))
@@ -127,6 +158,89 @@ func (s *Server) CreateFolder(name string) {
 	if err := s.user.Create(name, nil); err != nil {
 		s.tb.Fatal(err)
 	}
+	s.created(name)
+}
+
+func (s *Server) created(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.folders[name] == nil {
+		s.folders[name] = &folder{}
+	}
+}
+
+func (s *Server) deleted(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.folders, name)
+}
+
+func (s *Server) subscribed(name string, on bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if f := s.folders[name]; f != nil {
+		f.subscribed = on
+	}
+}
+
+// CreateSpecialFolder adds an empty folder with a special-use attribute,
+// such as imap.MailboxAttrSent. The server lists the attribute when it was
+// started with SPECIAL-USE among its capabilities.
+func (s *Server) CreateSpecialFolder(name string, use imap.MailboxAttr) {
+	s.tb.Helper()
+	s.CreateFolder(name)
+	s.mu.Lock()
+	s.folders[name].specialUse = []imap.MailboxAttr{use}
+	s.mu.Unlock()
+}
+
+// RenameFolder renames a folder, as another mail client would.
+func (s *Server) RenameFolder(oldName, newName string) {
+	s.tb.Helper()
+	if err := s.user.Rename(oldName, newName, nil); err != nil {
+		s.tb.Fatal(err)
+	}
+	s.renamed(oldName, newName)
+}
+
+// renamed moves what the server remembers about a folder, and the folders
+// within it, to the new name.
+func (s *Server) renamed(oldName, newName string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for name, f := range s.folders {
+		switch {
+		case name == oldName:
+			delete(s.folders, name)
+			s.folders[newName] = f
+		case strings.HasPrefix(name, oldName+"/"):
+			delete(s.folders, name)
+			s.folders[newName+strings.TrimPrefix(name, oldName)] = f
+		}
+	}
+	if oldName == "INBOX" {
+		s.folders["INBOX"] = &folder{} // renaming the inbox leaves an empty one
+	}
+}
+
+// HideFromList makes the server leave a folder out when it lists folders,
+// as a confused server might, until it is called again with false.
+func (s *Server) HideFromList(name string, hide bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.hidden == nil {
+		s.hidden = make(map[string]bool)
+	}
+	s.hidden[name] = hide
+}
+
+// Subscribe subscribes to a folder, as another mail client would.
+func (s *Server) Subscribe(name string) {
+	s.tb.Helper()
+	if err := s.user.Subscribe(name); err != nil {
+		s.tb.Fatal(err)
+	}
+	s.subscribed(name, true)
 }
 
 // ReplaceFolder deletes a folder and creates it again, empty. Its messages
@@ -138,7 +252,9 @@ func (s *Server) ReplaceFolder(name string) {
 	if err := s.user.Delete(name); err != nil {
 		s.tb.Fatal(err)
 	}
-	s.CreateFolder(name)
+	if err := s.user.Create(name, nil); err != nil {
+		s.tb.Fatal(err)
+	}
 }
 
 // Deliver adds a message to a folder, as arriving mail would, and returns
@@ -180,6 +296,51 @@ func (s *Server) Remove(folder string, uids ...uint32) {
 	if err := other.Expunge(nil, &set); err != nil {
 		s.tb.Fatal(err)
 	}
+}
+
+// SetFlags replaces the flags of a message, as another mail client would.
+func (s *Server) SetFlags(folder string, uid uint32, flags ...imap.Flag) {
+	s.tb.Helper()
+	other := imapmemserver.NewUserSession(s.user)
+	defer other.Close()
+	if _, err := other.Select(folder, &imap.SelectOptions{}); err != nil {
+		s.tb.Fatal(err)
+	}
+	set := &imap.StoreFlags{Op: imap.StoreFlagsSet, Silent: true, Flags: flags}
+	if flags == nil {
+		set.Flags = []imap.Flag{}
+	}
+	if err := other.Store(nil, imap.UIDSetNum(imap.UID(uid)), set, nil); err != nil {
+		s.tb.Fatal(err)
+	}
+}
+
+// Move moves messages to another folder, as another mail client without
+// the MOVE extension would: it copies them, then deletes the originals. It
+// returns the messages' UIDs in the folder they moved to.
+func (s *Server) Move(from, to string, uids ...uint32) []uint32 {
+	s.tb.Helper()
+	other := imapmemserver.NewUserSession(s.user)
+	defer other.Close()
+	if _, err := other.Select(from, &imap.SelectOptions{}); err != nil {
+		s.tb.Fatal(err)
+	}
+	var set imap.UIDSet
+	for _, uid := range uids {
+		set.AddNum(imap.UID(uid))
+	}
+	copied, err := other.Copy(set, to)
+	if err != nil {
+		s.tb.Fatal(err)
+	}
+	s.Remove(from, uids...)
+	var moved []uint32
+	for _, r := range copied.DestUIDs {
+		for uid := r.Start; uid <= r.Stop; uid++ {
+			moved = append(moved, uint32(uid))
+		}
+	}
+	return moved
 }
 
 // DropConnections cuts every open connection without a goodbye.
@@ -344,6 +505,99 @@ func (sess *session) Fetch(w *imapserver.FetchWriter, numSet imap.NumSet, option
 		return io.ErrClosedPipe
 	}
 	return sess.UserSession.Fetch(w, numSet, options)
+}
+
+// List lists the folders the server knows, with their special-use
+// attributes, which the in-memory mailbox has no place for.
+func (sess *session) List(w *imapserver.ListWriter, ref string, patterns []string, options *imap.ListOptions) error {
+	if options == nil {
+		options = &imap.ListOptions{}
+	}
+	srv := sess.srv
+	srv.mu.Lock()
+	var names []string
+	for name := range srv.folders {
+		if srv.hidden[name] {
+			continue
+		}
+		for _, pattern := range patterns {
+			if imapserver.MatchList(name, '/', ref, pattern) {
+				names = append(names, name)
+				break
+			}
+		}
+	}
+	slices.Sort(names)
+	var list []imap.ListData
+	for _, name := range names {
+		f := srv.folders[name]
+		data := imap.ListData{Mailbox: name, Delim: '/'}
+		if f.subscribed && (options.ReturnSubscribed || options.SelectSubscribed) {
+			data.Attrs = append(data.Attrs, imap.MailboxAttrSubscribed)
+		}
+		if options.ReturnSpecialUse || options.SelectSpecialUse {
+			data.Attrs = append(data.Attrs, f.specialUse...)
+		}
+		if (options.SelectSubscribed && !f.subscribed) || (options.SelectSpecialUse && len(f.specialUse) == 0) {
+			continue
+		}
+		list = append(list, data)
+	}
+	srv.mu.Unlock()
+
+	for i := range list {
+		if options.ReturnStatus != nil {
+			status, err := srv.user.Status(list[i].Mailbox, options.ReturnStatus)
+			if err != nil {
+				return err
+			}
+			list[i].Status = status
+		}
+		if err := w.WriteList(&list[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (sess *session) Create(name string, options *imap.CreateOptions) error {
+	if err := sess.UserSession.Create(name, options); err != nil {
+		return err
+	}
+	sess.srv.created(name)
+	return nil
+}
+
+func (sess *session) Delete(name string) error {
+	if err := sess.UserSession.Delete(name); err != nil {
+		return err
+	}
+	sess.srv.deleted(name)
+	return nil
+}
+
+func (sess *session) Rename(oldName, newName string, options *imap.RenameOptions) error {
+	if err := sess.UserSession.Rename(oldName, newName, options); err != nil {
+		return err
+	}
+	sess.srv.renamed(oldName, newName)
+	return nil
+}
+
+func (sess *session) Subscribe(name string) error {
+	if err := sess.UserSession.Subscribe(name); err != nil {
+		return err
+	}
+	sess.srv.subscribed(name, true)
+	return nil
+}
+
+func (sess *session) Unsubscribe(name string) error {
+	if err := sess.UserSession.Unsubscribe(name); err != nil {
+		return err
+	}
+	sess.srv.subscribed(name, false)
+	return nil
 }
 
 func (sess *session) Poll(w *imapserver.UpdateWriter, allowExpunge bool) error {

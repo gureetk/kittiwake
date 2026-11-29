@@ -1,0 +1,291 @@
+// Package imapread reads a mailbox for JMAP mode, over short-lived IMAP
+// connections that are separate from the watcher's IDLE connections.
+//
+// It never changes the mailbox. Folders are opened with EXAMINE, which is
+// read-only, and message content is fetched with BODY.PEEK, which leaves the
+// \Seen flag alone. A test holds it to an allowlist of commands.
+//
+// Connections are opened when needed, kept for a short while in case more
+// work follows, and closed after that. A login the server refuses is not
+// tried again for a while, however often the reader is asked, because
+// repeated failed logins can get an account locked.
+package imapread
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"log/slog"
+	"mime"
+	"sync"
+	"time"
+
+	"github.com/emersion/go-imap/v2"
+	"github.com/emersion/go-imap/v2/imapclient"
+
+	"github.com/gureetk/kittiwake/internal/imapconn"
+)
+
+// Defaults.
+const (
+	defaultMaxConns       = 2
+	defaultIdleTimeout    = time.Minute
+	defaultCommandTimeout = 30 * time.Second
+	defaultDialTimeout    = 30 * time.Second
+
+	// After a refused login, the reader waits this long before trying
+	// again, doubling with each refusal up to the maximum.
+	loginBackoffMin = time.Minute
+	loginBackoffMax = 30 * time.Minute
+)
+
+// Options configures a Reader.
+type Options struct {
+	// Account labels log lines. It is not sent to the server.
+	Account string
+
+	// Addr is the server as host:port. TLS starts with the first byte.
+	Addr string
+
+	// Username is the login name.
+	Username string
+
+	// Password is called before every login, so a changed secret is picked
+	// up without a restart.
+	Password func() (string, error)
+
+	// Logger receives connection and error messages. They carry the account
+	// label and folder names, and never mail content or secrets. Logger
+	// defaults to slog.Default.
+	Logger *slog.Logger
+
+	// TLSConfig replaces the default TLS settings. It exists for tests,
+	// which have to trust a throwaway certificate.
+	TLSConfig *tls.Config
+}
+
+// Reader reads one account's mailbox. It is safe for use by several
+// goroutines at once.
+type Reader struct {
+	opts Options
+	log  *slog.Logger
+
+	maxConns       int
+	idleTimeout    time.Duration
+	commandTimeout time.Duration
+	dialTimeout    time.Duration
+
+	slots chan struct{} // one per connection that may be open
+
+	mu        sync.Mutex
+	idle      []*conn // open and unused, most recently used last
+	closed    bool
+	refusals  int       // refused logins in a row
+	refused   error     // the last refusal
+	quietTill time.Time // no login before this time
+}
+
+// conn is one connection and what is known about it.
+type conn struct {
+	*imapconn.Conn
+	caps     imap.CapSet
+	lastUsed time.Time
+}
+
+// New checks opts and returns a Reader. Nothing connects until it is used.
+func New(opts Options) (*Reader, error) {
+	switch {
+	case opts.Addr == "":
+		return nil, errors.New("imapread: no address")
+	case opts.Username == "":
+		return nil, errors.New("imapread: no username")
+	case opts.Password == nil:
+		return nil, errors.New("imapread: no password source")
+	}
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	r := &Reader{
+		opts:           opts,
+		log:            logger.With("account", opts.Account),
+		maxConns:       defaultMaxConns,
+		idleTimeout:    defaultIdleTimeout,
+		commandTimeout: defaultCommandTimeout,
+		dialTimeout:    defaultDialTimeout,
+	}
+	r.slots = make(chan struct{}, r.maxConns)
+	return r, nil
+}
+
+// ErrClosed is returned once the reader has been closed.
+var ErrClosed = errors.New("imapread: the reader is closed")
+
+// Close logs out of every connection that is not in use, and makes the
+// reader refuse further work. Connections in use are closed when they are
+// handed back.
+func (r *Reader) Close() {
+	r.mu.Lock()
+	r.closed = true
+	idle := r.idle
+	r.idle = nil
+	r.mu.Unlock()
+	for _, c := range idle {
+		c.Logout()
+		c.Close()
+	}
+}
+
+// with runs fn on a connection. A connection that was kept from earlier
+// work may have been dropped by the server in the meantime; if fn fails
+// because of that, it is run once more on a new connection.
+func (r *Reader) with(ctx context.Context, fn func(*conn) error) error {
+	for attempt := 0; ; attempt++ {
+		c, reused, err := r.get(ctx)
+		if err != nil {
+			return err
+		}
+		err = fn(c)
+		broken := c.Closed()
+		r.put(c, broken)
+		if err != nil && broken && reused && attempt == 0 && ctx.Err() == nil {
+			continue
+		}
+		return err
+	}
+}
+
+// get hands out a connection: a kept one if there is one, a new one
+// otherwise. It waits while every connection is in use.
+func (r *Reader) get(ctx context.Context) (c *conn, reused bool, err error) {
+	select {
+	case r.slots <- struct{}{}:
+	case <-ctx.Done():
+		return nil, false, ctx.Err()
+	}
+	defer func() {
+		if err != nil {
+			<-r.slots
+		}
+	}()
+
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return nil, false, ErrClosed
+	}
+	var stale []*conn
+	for len(r.idle) > 0 {
+		last := r.idle[len(r.idle)-1]
+		r.idle = r.idle[:len(r.idle)-1]
+		if last.Closed() || time.Since(last.lastUsed) > r.idleTimeout {
+			stale = append(stale, last)
+			continue
+		}
+		c = last
+		break
+	}
+	r.mu.Unlock()
+	for _, s := range stale {
+		s.Close()
+	}
+	if c != nil {
+		return c, true, nil
+	}
+	c, err = r.dial(ctx)
+	return c, false, err
+}
+
+// put hands a connection back. A broken one is closed, as is any kept
+// connection that has been unused for too long. Those are closed without
+// logging out, which over a dead connection would wait for the time limit.
+func (r *Reader) put(c *conn, broken bool) {
+	defer func() { <-r.slots }()
+	r.mu.Lock()
+	if broken || r.closed {
+		r.mu.Unlock()
+		c.Close()
+		return
+	}
+	c.lastUsed = time.Now()
+	r.idle = append(r.idle, c)
+	var stale []*conn
+	keep := r.idle[:0]
+	for _, k := range r.idle {
+		if time.Since(k.lastUsed) > r.idleTimeout {
+			stale = append(stale, k)
+		} else {
+			keep = append(keep, k)
+		}
+	}
+	r.idle = keep
+	r.mu.Unlock()
+	for _, s := range stale {
+		s.Close()
+	}
+}
+
+// dial opens and logs in a new connection, unless a recent login was
+// refused.
+func (r *Reader) dial(ctx context.Context) (*conn, error) {
+	r.mu.Lock()
+	if time.Now().Before(r.quietTill) {
+		err := r.refused
+		r.mu.Unlock()
+		return nil, fmt.Errorf("not logging in again yet after a refusal: %w", err)
+	}
+	r.mu.Unlock()
+
+	password, err := r.opts.Password()
+	if err != nil {
+		return nil, imapconn.Persistent(fmt.Errorf("reading the password: %w", err))
+	}
+	ic, err := imapconn.Dial(ctx, imapconn.Options{
+		Addr:           r.opts.Addr,
+		DialTimeout:    r.dialTimeout,
+		CommandTimeout: r.commandTimeout,
+		Handler:        &imapclient.UnilateralDataHandler{},
+		WordDecoder:    &mime.WordDecoder{},
+		TLSConfig:      r.opts.TLSConfig,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := ic.Login(r.opts.Username, password); err != nil {
+		ic.Close()
+		var refused *imapconn.ServerError
+		if imapconn.IsPersistent(err) && errors.As(err, &refused) {
+			r.refusal(err)
+			if refused.Text != "" {
+				r.log.Debug("server response", "text", refused.Text)
+			}
+		}
+		return nil, err
+	}
+	caps, err := ic.Caps()
+	if err != nil {
+		ic.Close()
+		return nil, err
+	}
+	r.mu.Lock()
+	r.refusals, r.refused = 0, nil
+	r.mu.Unlock()
+	return &conn{Conn: ic, caps: caps}, nil
+}
+
+// refusal notes a refused login and works out how long to wait before the
+// next one.
+func (r *Reader) refusal(err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	wait := loginBackoffMin
+	for i := 0; i < r.refusals && wait < loginBackoffMax; i++ {
+		wait *= 2
+	}
+	wait = min(wait, loginBackoffMax)
+	r.refusals++
+	r.refused = err
+	r.quietTill = time.Now().Add(wait)
+	r.log.Error("the server refused the login for reading the mailbox", "error", err, "retry_in", wait.String())
+}
