@@ -229,8 +229,14 @@ func TestSealedColumnsAreNotInTheFile(t *testing.T) {
 		if len(data) == 0 {
 			continue
 		}
-		needles := []string{"needle", "Needle", "haystack", strings.ReplaceAll(password, "-", "")}
-		needles = append(needles, strings.Split(password, "-")[:3]...)
+		needles := []string{"needle", "Needle", "haystack", password, strings.ReplaceAll(password, "-", "")}
+		// Pieces of the password too, two groups at a time: a single group
+		// of four letters turns up by chance in a file this size now and
+		// then, two together do not.
+		groups := strings.Split(password, "-")
+		for i := 0; i+1 < len(groups); i++ {
+			needles = append(needles, groups[i]+groups[i+1], groups[i]+"-"+groups[i+1])
+		}
 		for _, needle := range needles {
 			if regexp.MustCompile(needle).Match(data) {
 				t.Errorf("%s holds %q in the clear", filepath.Base(file), needle)
