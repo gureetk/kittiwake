@@ -201,7 +201,7 @@ A few more things to know:
 
 ### JMAP mode
 
-JMAP mode serves the mailbox to a JMAP mail app, such as [Sterna Mail](https://zff.dev/emon/sterna-mail) with a JMAP account. For now the app can read: folders, message lists, search, messages with their attachments, and threads. Changes made elsewhere show up within a minute, and new mail in a watched folder within seconds. Push to the app, and marking, moving, deleting and sending, come in the next steps of the roadmap.
+JMAP mode serves the mailbox to a JMAP mail app, such as [Sterna Mail](https://zff.dev/emon/sterna-mail) with a JMAP account. For now the app can read: folders, message lists, search, messages with their attachments, and threads, and it can ask for what has changed since it last looked instead of reading everything again. New mail, deletions and changes of flags in a watched folder show up within seconds; changes elsewhere within a minute, or for flags in folders that are not watched, within a quarter of an hour. Push to the app, and marking, moving, deleting and sending, come in the next steps of the roadmap.
 
 JMAP mode listens for plain HTTP on your network. It needs a reverse proxy in front that serves TLS, because JMAP apps refuse a server without it.
 

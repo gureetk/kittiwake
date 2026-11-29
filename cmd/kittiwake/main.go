@@ -155,6 +155,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 				Password:  acct.Password,
 				Folder:    folder,
 				OnEvent:   onEvent(logger, waker, notifier, jmapSvc.trigger),
+				Changes:   acct.JMAPEnabled(),
 				Details:   details,
 				Logger:    logger,
 				TLSConfig: testOnly.tlsConfig,
@@ -263,15 +264,20 @@ func newNotifier(acct config.Account, sender *push.Sender, logger *slog.Logger) 
 
 // onEvent returns what is done with a watcher's events. New mail goes in the
 // event log, one line per batch, naming the messages by UID and nothing
-// else, and is handed to the notifier if there is one. And any event is a
-// reason to wake the mail app, and to bring the JMAP index up to date: a
-// Resync means mail may have arrived unseen.
+// else, and is handed to the notifier if there is one. New mail and a
+// Resync wake the mail app: a Resync means mail may have arrived unseen.
+// Every event, a Changed one included, brings the folder's JMAP index up to
+// date.
 //
 // A Resync brings no notification. There is nothing to say about mail that
-// may or may not have arrived.
-func onEvent(logger *slog.Logger, waker *wake.Waker, notifier *notify.Notifier, index func(account string)) func(imapwatch.Event) {
+// may or may not have arrived. A Changed event, a deletion or a change of
+// flags, brings neither a notification nor a wake signal.
+func onEvent(logger *slog.Logger, waker *wake.Waker, notifier *notify.Notifier, index func(account, folder string)) func(imapwatch.Event) {
 	return func(e imapwatch.Event) {
-		index(e.Account)
+		index(e.Account, e.Folder)
+		if e.Kind == imapwatch.Changed {
+			return
+		}
 		if e.Kind == imapwatch.NewMail && len(e.UIDs) > 0 {
 			logger.Info("new mail",
 				"account", e.Account,

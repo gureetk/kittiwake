@@ -148,14 +148,14 @@ func (svc *jmapService) run(ctx context.Context, logger *slog.Logger) {
 	}
 }
 
-// trigger asks for the index of an account to be brought up to date, as
-// when its watcher has seen new mail.
-func (svc *jmapService) trigger(account string) {
+// trigger asks for a folder's index to be brought up to date, as when its
+// watcher has seen new mail or a change.
+func (svc *jmapService) trigger(account, folder string) {
 	if svc == nil {
 		return
 	}
 	if s, ok := svc.syncers[account]; ok {
-		s.Trigger()
+		s.TriggerFolder(folder)
 	}
 }
 

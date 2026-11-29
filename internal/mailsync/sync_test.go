@@ -228,12 +228,24 @@ func TestFlagChanges(t *testing.T) {
 	}
 
 	// Flagging it changes nothing a folder's status shows, so only a full
-	// sweep notices.
+	// sweep notices,
 	f.srv.SetFlags("INBOX", uid, imap.FlagSeen, imap.FlagFlagged)
 	f.sweep(false)
+	if got := f.email(id).Flags; got != store.FlagSeen {
+		t.Fatalf("flags %b; an ordinary sweep was not expected to notice", got)
+	}
 	f.sweep(true)
 	if got := f.email(id).Flags; got != store.FlagSeen|store.FlagFlagged {
 		t.Fatalf("flags %b after the message was flagged", got)
+	}
+
+	// or one asked to look at the folder, as when the watcher has heard of
+	// a change there.
+	f.srv.SetFlags("INBOX", uid, imap.FlagSeen)
+	f.sync.TriggerFolder("INBOX")
+	f.sweep(false)
+	if got := f.email(id).Flags; got != store.FlagSeen {
+		t.Fatalf("flags %b after a sweep asked to look at the folder", got)
 	}
 }
 

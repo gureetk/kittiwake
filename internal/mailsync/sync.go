@@ -74,6 +74,9 @@ type Syncer struct {
 	mu       sync.Mutex // one sweep at a time
 	last     map[string]imapread.Status
 	lastFull time.Time
+
+	dirtyMu sync.Mutex
+	dirty   map[string]bool // folders to sync whatever their status says
 }
 
 // New returns a Syncer. Nothing happens until Run or Sweep.
@@ -103,6 +106,19 @@ func (s *Syncer) Trigger() {
 	case s.trigger <- struct{}{}:
 	default:
 	}
+}
+
+// TriggerFolder asks for a sweep soon that syncs the given folder whatever
+// its status says, as when the watcher has seen a change of flags there,
+// which a folder's status does not show. It never blocks.
+func (s *Syncer) TriggerFolder(name string) {
+	s.dirtyMu.Lock()
+	if s.dirty == nil {
+		s.dirty = make(map[string]bool)
+	}
+	s.dirty[name] = true
+	s.dirtyMu.Unlock()
+	s.Trigger()
 }
 
 // Run sweeps at once, then on a timer and whenever triggered, until ctx is
@@ -175,13 +191,19 @@ func (s *Syncer) Sweep(ctx context.Context, full bool) error {
 		return fmt.Errorf("asking about folders: %w", err)
 	}
 
+	// Folders asked for from now on go to the next sweep.
+	s.dirtyMu.Lock()
+	dirty := s.dirty
+	s.dirty = nil
+	s.dirtyMu.Unlock()
+
 	sw := &sweep{s: s, ctx: ctx, infos: infos, indexed: indexed}
 	for _, name := range names {
 		st, ok := statuses[name]
 		if !ok {
 			continue // gone since it was listed
 		}
-		if _, known := indexed[name]; known && !full && s.last[name] == st {
+		if _, known := indexed[name]; known && !full && !dirty[name] && s.last[name] == st {
 			continue
 		}
 		if err := sw.plan(name); err != nil {
@@ -189,6 +211,15 @@ func (s *Syncer) Sweep(ctx context.Context, full bool) error {
 		}
 	}
 	if err := sw.run(); err != nil {
+		// What was asked for has not been done; it waits for the next try.
+		s.dirtyMu.Lock()
+		for name := range dirty {
+			if s.dirty == nil {
+				s.dirty = make(map[string]bool)
+			}
+			s.dirty[name] = true
+		}
+		s.dirtyMu.Unlock()
 		return err
 	}
 

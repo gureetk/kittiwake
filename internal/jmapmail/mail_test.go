@@ -77,7 +77,7 @@ func TestEmailQuery(t *testing.T) {
 	if got := ids(out); !slices.Equal(got, want) || out["total"] != float64(4) || out["position"] != float64(0) || out["queryState"] == "" {
 		t.Fatalf("inbox query %v, want %v", out, want)
 	}
-	if out["canCalculateChanges"] != false {
+	if out["canCalculateChanges"] != true {
 		t.Errorf("canCalculateChanges %v", out["canCalculateChanges"])
 	}
 

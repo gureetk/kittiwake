@@ -80,7 +80,12 @@ var ErrUnsupportedSort = errors.New("unsupported sort")
 var ErrUnsupportedFilter = errors.New("unsupported filter")
 
 // Query returns the ids of every message that matches, in order, and the
-// state for messages, as of one moment.
+// state of the query, as of one moment.
+//
+// A query's state is not the state for messages: what a query returns
+// depends on threads too, when they are collapsed, so its state is the
+// latest change to either. It is a position in the same log, so it can be
+// given to Changes for messages and for threads alike.
 func (a *Account) Query(ctx context.Context, q Query) ([]string, string, error) {
 	where := queryBuilder{account: a.key}
 	if q.Filter != nil {
@@ -124,8 +129,14 @@ func (a *Account) Query(ctx context.Context, q Query) ([]string, string, error) 
 		if err := rows.Err(); err != nil {
 			return err
 		}
-		state, err = a.stateIn(ctx, tx, TypeEmail)
-		return err
+		var latest int64
+		if err := tx.QueryRowContext(ctx,
+			"SELECT coalesce(max(changed), 0) FROM changes WHERE account = ? AND type IN (?, ?)",
+			a.key, TypeEmail, TypeThread).Scan(&latest); err != nil {
+			return err
+		}
+		state = a.st.state(latest)
+		return nil
 	})
 	if err != nil {
 		return nil, "", err
