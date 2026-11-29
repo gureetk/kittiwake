@@ -161,8 +161,9 @@ func (s *Server) dispatch(ctx context.Context, call *Call) (out []*response) {
 	}()
 	result, err := m.fn(ctx, call)
 	if err != nil {
-		var me *MethodError
-		if !errors.As(err, &me) {
+		// A method error on its own is the client's business. Anything
+		// else, or a method error with a cause behind it, is logged.
+		if me, plain := err.(*MethodError); !plain || me == nil {
 			s.log.Warn("a method failed", "method", call.Name, "error", err)
 		}
 		return []*response{errorResponse(call.ID, ErrorFor(err))}

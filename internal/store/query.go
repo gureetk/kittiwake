@@ -30,6 +30,13 @@ type Condition struct {
 
 	HasKeyword string // has this keyword
 	NotKeyword string // does not have this keyword
+
+	// The thread conditions hold for a message whose thread has, in all,
+	// some or none of its messages, the keyword, wherever those messages
+	// are.
+	AllInThreadHaveKeyword  string
+	SomeInThreadHaveKeyword string
+	NoneInThreadHaveKeyword string
 }
 
 // Operator joins filters with "AND", "OR" or "NOT", as in JMAP: NOT matches
@@ -75,7 +82,7 @@ var ErrUnsupportedFilter = errors.New("unsupported filter")
 // Query returns the ids of every message that matches, in order, and the
 // state for messages, as of one moment.
 func (a *Account) Query(ctx context.Context, q Query) ([]string, string, error) {
-	var where queryBuilder
+	where := queryBuilder{account: a.key}
 	if q.Filter != nil {
 		if err := where.add(q.Filter); err != nil {
 			return nil, "", err
@@ -161,8 +168,9 @@ func orderBy(sorts []Sort) (string, error) {
 // queryBuilder writes a filter as an SQL condition with parameters. Column
 // names come from this file only; every value is a parameter.
 type queryBuilder struct {
-	sql  strings.Builder
-	args []any
+	account int64
+	sql     strings.Builder
+	args    []any
 }
 
 func (b *queryBuilder) add(f Filter) error {
@@ -253,6 +261,16 @@ func (b *queryBuilder) condition(c Condition) error {
 		sql, args := keywordTerm(c.NotKeyword)
 		term("NOT ("+sql+")", args...)
 	}
+	thread := func(keyword, form string) {
+		if keyword == "" {
+			return
+		}
+		sql, args := keywordTerm(keyword)
+		term(strings.Replace(form, "%", sql, 1), append([]any{b.account}, args...)...)
+	}
+	thread(c.SomeInThreadHaveKeyword, "thread IN (SELECT thread FROM emails WHERE account = ? AND %)")
+	thread(c.NoneInThreadHaveKeyword, "thread NOT IN (SELECT thread FROM emails WHERE account = ? AND %)")
+	thread(c.AllInThreadHaveKeyword, "thread NOT IN (SELECT thread FROM emails WHERE account = ? AND NOT (%))")
 	if len(terms) == 0 {
 		b.sql.WriteString("1")
 		return nil
