@@ -220,6 +220,14 @@ func TestSealedColumnsAreNotInTheFile(t *testing.T) {
 	if err := a.SyncIdentities(ctx, []string{"needle@example.org"}, "Needle Person"); err != nil {
 		t.Fatal(err)
 	}
+	_, err = a.AddSubmission(ctx, Submission{
+		Identity: "i1", Email: "e1", Thread: "t1",
+		MailFrom: "needle-from@example.org", RcptTo: []string{"needle-to@example.net"},
+		Delivery: map[string]Delivery{"needle-to@example.net": {SMTPReply: "250 needle queued", Delivered: "queued", Displayed: "unknown"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	needleName := "Needle Reply"
 	_, err = a.AddIdentity(ctx, Identity{
 		Name: "Needle Alias", Email: "needle-alias@example.org",

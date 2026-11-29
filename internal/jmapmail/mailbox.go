@@ -40,7 +40,7 @@ func mailboxGet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (any, err
 		return nil, err
 	}
 
-	all := mailboxObjects(boxes, counts, src.Writer != nil)
+	all := mailboxObjects(boxes, counts, src.Writer != nil, src.Sender != nil)
 	list := []map[string]any{}
 	notFound := []string{}
 	if args.IDs == nil {
@@ -68,7 +68,8 @@ func mailboxGet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (any, err
 //
 // With writable, the messages in a mailbox that holds mail can be marked,
 // moved and deleted, and folders other than the inbox renamed and deleted.
-func mailboxObjects(boxes []store.Mailbox, counts map[string]store.Counts, writable bool) map[string]map[string]any {
+// With sending, the messages in it can be sent.
+func mailboxObjects(boxes []store.Mailbox, counts map[string]store.Counts, writable, sending bool) map[string]map[string]any {
 	byName := make(map[string]store.Mailbox, len(boxes))
 	for _, b := range boxes {
 		byName[b.Name] = b
@@ -96,6 +97,7 @@ func mailboxObjects(boxes []store.Mailbox, counts map[string]store.Counts, writa
 		n := counts[b.ID]
 		items := writable && b.Selectable
 		folder := writable && b.Role != "inbox"
+		submit := sending && b.Selectable
 		out[b.ID] = map[string]any{
 			"id":            b.ID,
 			"name":          name,
@@ -106,7 +108,6 @@ func mailboxObjects(boxes []store.Mailbox, counts map[string]store.Counts, writa
 			"unreadEmails":  n.Unread,
 			"totalThreads":  n.Threads,
 			"unreadThreads": n.UnreadThreads,
-			// Mail is not sent yet. The inbox stays where it is.
 			"myRights": map[string]bool{
 				"mayReadItems":   b.Selectable,
 				"mayAddItems":    items,
@@ -116,7 +117,7 @@ func mailboxObjects(boxes []store.Mailbox, counts map[string]store.Counts, writa
 				"mayCreateChild": writable,
 				"mayRename":      folder,
 				"mayDelete":      folder,
-				"maySubmit":      false,
+				"maySubmit":      submit,
 			},
 			"isSubscribed": b.Subscribed,
 		}

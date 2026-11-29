@@ -300,7 +300,7 @@ func (m *mailboxes) create(c *jmap.Call, raw json.RawMessage) (map[string]any, *
 			return nil, nil, err
 		}
 	}
-	obj := mailboxObjects([]store.Mailbox{box}, nil, true)[box.ID]
+	obj := mailboxObjects([]store.Mailbox{box}, nil, true, m.src.Sender != nil)[box.ID]
 	out := map[string]any{"id": box.ID}
 	for _, k := range []string{"role", "sortOrder", "totalEmails", "unreadEmails", "totalThreads", "unreadThreads", "myRights"} {
 		out[k] = obj[k]
@@ -336,7 +336,7 @@ func (m *mailboxes) update(c *jmap.Call, id string, patch map[string]json.RawMes
 
 	// Where the folder is to be: its name and parent as they are, unless
 	// the patch changes them.
-	obj := mailboxObjects(m.list, nil, true)[box.ID]
+	obj := mailboxObjects(m.list, nil, true, m.src.Sender != nil)[box.ID]
 	name := obj["name"].(string)
 	parent := ""
 	if p, ok := obj["parentId"].(string); ok {
