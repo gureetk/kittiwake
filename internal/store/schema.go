@@ -146,4 +146,17 @@ CREATE TABLE uploads (
     UNIQUE (account, id)
 );
 `,
+
+	// 5: identities (RFC 8621, section 6), the configured ones and those
+	// clients make.
+	`
+CREATE TABLE identities (
+    account    INTEGER NOT NULL REFERENCES accounts(account) ON DELETE CASCADE,
+    id         TEXT NOT NULL,              -- the JMAP id
+    data       BLOB NOT NULL,              -- sealed: name, address, reply-to, bcc, signatures
+    configured INTEGER NOT NULL DEFAULT 0, -- 1 for those the configuration names
+    created    INTEGER NOT NULL,           -- Unix nanoseconds, for their order
+    PRIMARY KEY (account, id)
+) WITHOUT ROWID;
+`,
 }

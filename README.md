@@ -231,6 +231,7 @@ JMAP mode listens for plain HTTP on your network. It needs a reverse proxy in fr
 - Kittiwake changes the mailbox only when the app asks. Reading a message leaves it unread on the server until the app marks it read. A message deleted in the app is deleted on the server for good; apps usually move it to the trash first. On a server without UIDPLUS, a deleted or moved message is only marked deleted there, since removing it would also remove what other mail programs have marked deleted; it disappears from the app at once, and from the server when another program empties the folder.
 - Push messages are encrypted to keys the app makes, so the push server cannot read them, and they only carry the new state of what changed: no subject, no sender. An app that offers no keys is refused, unless `allow_plaintext_push` is on.
 - A push subscription belongs to the device that made it and is removed with the device. It lasts 30 days at most; apps renew theirs.
+- The app is offered an identity for each address in `addresses`. It can change their names and signatures, and make identities of its own for any address the setting allows; it cannot remove those the setting names. The identity for an address taken out of the setting goes at the next start.
 
 ## Configuration
 
@@ -270,7 +271,8 @@ Configuration is a single TOML file. [`kittiwake.example.toml`](kittiwake.exampl
 
 | Setting | Meaning |
 | --- | --- |
-| `name` | The name shown with the account's address as the sender of its mail. Optional |
+| `name` | The name shown with the account's addresses as the sender of its mail. Optional |
+| `addresses` | The addresses mail may be sent from, each of which the app is offered as an identity. An entry like `"*@example.org"` allows any address in that domain, for which the app can make identities of its own. Only the mail provider knows which addresses it accepts, so list those it does. Defaults to the `username`, if that is an address |
 | `enabled` | Set to `false` to switch the mode off without removing the section |
 
 `[jmap]` sets up the JMAP server, which serves every account with an `[account.jmap]` section.

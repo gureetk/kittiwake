@@ -302,7 +302,7 @@ func TestThreadAndIdentity(t *testing.T) {
 
 	_, out = f.call("Identity/get", map[string]any{"ids": nil})
 	list := out["list"].([]any)
-	if len(list) != 1 {
+	if len(list) != 2 {
 		t.Fatalf("identities %v", out)
 	}
 	id := list[0].(map[string]any)

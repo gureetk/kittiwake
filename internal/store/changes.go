@@ -12,9 +12,10 @@ import (
 type Type int
 
 const (
-	TypeMailbox Type = 1
-	TypeEmail   Type = 2
-	TypeThread  Type = 3
+	TypeMailbox  Type = 1
+	TypeEmail    Type = 2
+	TypeThread   Type = 3
+	TypeIdentity Type = 4
 )
 
 // defaultTombstones is how many destroyed objects of one type the log keeps
@@ -257,7 +258,7 @@ func (t *txn) finish() error {
 			}
 		}
 	}
-	for _, typ := range []Type{TypeMailbox, TypeEmail, TypeThread} {
+	for _, typ := range []Type{TypeMailbox, TypeEmail, TypeThread, TypeIdentity} {
 		if err := t.prune(typ); err != nil {
 			return err
 		}

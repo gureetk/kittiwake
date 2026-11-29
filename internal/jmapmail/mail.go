@@ -17,7 +17,7 @@ import (
 	"github.com/gureetk/kittiwake/internal/store"
 )
 
-// CapSubmission is the capability Identity/get belongs to.
+// CapSubmission is the capability identities and sending belong to.
 const CapSubmission = "urn:ietf:params:jmap:submission"
 
 // Source is what the methods need to serve one account.
@@ -44,9 +44,10 @@ type Source struct {
 	// the index up to date soon. It may be nil.
 	Stale func()
 
-	// Name and Email describe the account's one identity: who its mail is
-	// from.
-	Name, Email string
+	// Addresses lists the addresses the account may send from, as the
+	// configuration gives them. An entry of "*", "@" and a domain allows
+	// every address in that domain.
+	Addresses []string
 }
 
 // Register adds the mail methods and downloads to a server. Each account
@@ -60,7 +61,9 @@ func Register(s *jmap.Server) {
 	s.Register("Email/query", jmap.CapMail, emailQuery)
 	s.Register("Email/get", jmap.CapMail, func(ctx context.Context, c *jmap.Call) (any, error) { return emailGet(ctx, c, limits) })
 	s.Register("Thread/get", jmap.CapMail, func(ctx context.Context, c *jmap.Call) (any, error) { return threadGet(ctx, c, limits) })
-	s.Register("Identity/get", CapSubmission, identityGet)
+	s.Register("Identity/get", CapSubmission, func(ctx context.Context, c *jmap.Call) (any, error) { return identityGet(ctx, c, limits) })
+	s.Register("Identity/changes", CapSubmission, changes(store.TypeIdentity, false))
+	s.Register("Identity/set", CapSubmission, func(ctx context.Context, c *jmap.Call) (any, error) { return identitySet(ctx, c, limits) })
 	s.Register("Mailbox/changes", jmap.CapMail, changes(store.TypeMailbox, true))
 	s.Register("Email/changes", jmap.CapMail, changes(store.TypeEmail, false))
 	s.Register("Thread/changes", jmap.CapMail, changes(store.TypeThread, false))

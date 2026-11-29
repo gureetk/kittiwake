@@ -212,7 +212,11 @@ func newFixtureWith(t *testing.T, opts fixtureOptions) *fixture {
 		t.Fatal(err)
 	}
 
-	src := &Source{Index: f.idx, Reader: reader, Name: "User", Email: imaptest.Username,
+	addresses := []string{imaptest.Username, "*@example.net"}
+	if err := f.idx.SyncIdentities(context.Background(), addresses, "User"); err != nil {
+		t.Fatal(err)
+	}
+	src := &Source{Index: f.idx, Reader: reader, Addresses: addresses,
 		Stale: func() { f.stale.Add(1) }}
 	if opts.writable {
 		src.Writer = imapread.NewWriter(reader)

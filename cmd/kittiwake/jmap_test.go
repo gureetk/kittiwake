@@ -157,7 +157,7 @@ func TestJMAPMode(t *testing.T) {
 	})
 	api := func(calls string) map[string]any {
 		req, _ := http.NewRequest("POST", "http://"+addr+"/jmap/api", strings.NewReader(
-			`{"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"],"methodCalls":`+calls+`}`))
+			`{"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail","urn:ietf:params:jmap:submission"],"methodCalls":`+calls+`}`))
 		req.SetBasicAuth(imaptest.Username, password)
 		res, err := http.DefaultClient.Do(req)
 		if err != nil {
@@ -237,6 +237,14 @@ func TestJMAPMode(t *testing.T) {
 	folders, err := reader.Folders(context.Background())
 	if err != nil || !slices.ContainsFunc(folders, func(f imapread.Folder) bool { return f.Name == "Receipts" }) {
 		t.Errorf("the server's folders: %v, %v", folders, err)
+	}
+
+	// The configuration's address, the username by default, is the
+	// account's identity.
+	identities := api(`[["Identity/get",{"accountId":"` + account + `","properties":["email","name","mayDelete"]},"i"]]`)
+	if b, _ := json.Marshal(identities["methodResponses"]); !strings.Contains(string(b), `"email":"`+imaptest.Username+`","id":`) ||
+		!strings.Contains(string(b), `"mayDelete":false,"name":"Test User"`) {
+		t.Errorf("Identity/get: %s", b)
 	}
 
 	cancel()
