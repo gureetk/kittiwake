@@ -436,10 +436,12 @@ func expired(sub store.Subscription, now time.Time) bool {
 // allTypes returns the types a state change can name, with their states.
 func allTypes(s store.States) map[string]string {
 	return map[string]string{
-		"Mailbox":       s.Mailbox,
-		"Email":         s.Email,
-		"Thread":        s.Thread,
-		"EmailDelivery": s.EmailDelivery,
+		"Mailbox":         s.Mailbox,
+		"Email":           s.Email,
+		"Thread":          s.Thread,
+		"EmailDelivery":   s.EmailDelivery,
+		"Identity":        s.Identity,
+		"EmailSubmission": s.EmailSubmission,
 	}
 }
 
