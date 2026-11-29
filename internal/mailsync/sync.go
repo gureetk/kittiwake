@@ -254,6 +254,38 @@ func (s *Syncer) Sweep(ctx context.Context, full bool) error {
 	return nil
 }
 
+// SyncFolders brings the given folders up to date now, whatever their
+// status says, and returns once the index has them, as after a message is
+// added to one. It waits for a sweep under way to finish first.
+func (s *Syncer) SyncFolders(ctx context.Context, names ...string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	folders, err := s.r.Folders(ctx)
+	if err != nil {
+		return fmt.Errorf("listing folders: %w", err)
+	}
+	if !slices.ContainsFunc(folders, func(f imapread.Folder) bool { return f.Name == "INBOX" }) {
+		return errors.New("the server listed no inbox; the folder list is not trusted")
+	}
+	boxes, _, _, err := s.idx.Mailboxes(ctx)
+	if err != nil {
+		return err
+	}
+	indexed := make(map[string]store.Mailbox, len(boxes))
+	for _, b := range boxes {
+		indexed[b.Name] = b
+	}
+	sw := &sweep{s: s, ctx: ctx, infos: folderInfos(folders), indexed: indexed}
+	for _, f := range folders {
+		if f.Selectable && slices.Contains(names, f.Name) {
+			if err := sw.plan(f.Name); err != nil {
+				return err
+			}
+		}
+	}
+	return sw.run()
+}
+
 // sweep is the work of one Sweep.
 type sweep struct {
 	s       *Syncer

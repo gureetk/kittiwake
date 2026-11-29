@@ -401,3 +401,22 @@ func TestListWithoutAnInbox(t *testing.T) {
 		t.Fatal("the inbox was emptied")
 	}
 }
+
+// SyncFolders brings the folders asked for up to date at once, and leaves
+// the others alone.
+func TestSyncFolders(t *testing.T) {
+	f := newFixture(t)
+	f.srv.CreateFolder("Drafts")
+	f.sweep(true)
+	draft := f.srv.Deliver("Drafts")
+	other := f.srv.Deliver("INBOX")
+	if err := f.sync.SyncFolders(context.Background(), "Drafts", "Nowhere"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := f.folder("Drafts")[draft]; !ok {
+		t.Error("the new draft is not in the index")
+	}
+	if _, ok := f.folder("INBOX")[other]; ok {
+		t.Error("a folder not asked for was synced")
+	}
+}

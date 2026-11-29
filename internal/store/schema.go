@@ -132,4 +132,18 @@ CREATE TABLE push_subscriptions (
 -- For the delivery state, the latest message to join the index.
 CREATE INDEX changes_by_creation ON changes(account, type, created);
 `,
+
+	// 4: blobs clients upload, such as a message to import, kept for a
+	// day.
+	`
+CREATE TABLE uploads (
+    account INTEGER NOT NULL REFERENCES accounts(account) ON DELETE CASCADE,
+    id      TEXT NOT NULL,     -- the blob id
+    type    TEXT NOT NULL,     -- the media type the client gave
+    size    INTEGER NOT NULL,  -- in bytes
+    data    BLOB NOT NULL,     -- sealed: the content
+    created INTEGER NOT NULL,  -- Unix seconds
+    UNIQUE (account, id)
+);
+`,
 }

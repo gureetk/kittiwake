@@ -131,8 +131,9 @@ type fixture struct {
 
 // fixtureOptions changes what newFixture makes.
 type fixtureOptions struct {
-	writable bool       // give the account a writer
-	caps     []imap.Cap // more server capabilities
+	writable bool        // give the account a writer
+	caps     []imap.Cap  // more server capabilities
+	limits   jmap.Limits // the server's, if not the default
 }
 
 // newWritableFixture is newFixture with a writer, on a server with caps
@@ -215,18 +216,23 @@ func newFixtureWith(t *testing.T, opts fixtureOptions) *fixture {
 		Stale: func() { f.stale.Add(1) }}
 	if opts.writable {
 		src.Writer = imapread.NewWriter(reader)
+		src.SyncFolders = f.sync.SyncFolders
 		src.Changed = func(folder string) {
 			f.changedMu.Lock()
 			f.changed = append(f.changed, folder)
 			f.changedMu.Unlock()
 		}
 	}
+	limits := opts.limits
+	if limits == (jmap.Limits{}) {
+		limits = jmap.DefaultLimits
+	}
 	acct := &jmap.Account{
 		Name: "personal", Username: imaptest.Username, Index: f.idx,
-		Capabilities: AccountCapabilities(jmap.DefaultLimits),
+		Capabilities: AccountCapabilities(limits),
 		Data:         src, ReadOnly: !opts.writable,
 	}
-	if f.srv, err = jmap.New(jmap.Options{PublicURL: "https://mail.example.org", Accounts: []*jmap.Account{acct}, Logger: logger}); err != nil {
+	if f.srv, err = jmap.New(jmap.Options{PublicURL: "https://mail.example.org", Accounts: []*jmap.Account{acct}, Logger: logger, Limits: limits}); err != nil {
 		t.Fatal(err)
 	}
 	Register(f.srv)

@@ -62,7 +62,7 @@ type Server struct {
 	gate     chan struct{} // not nil while the server is held
 	muted    bool
 	details  detailMode
-	noCopyID bool // leave COPYUID out of answers to COPY
+	noCopyID bool // leave COPYUID and APPENDUID out of answers
 
 	// folders lists the folders, with what the in-memory mailbox cannot
 	// say about them itself. See session.List.
@@ -355,9 +355,9 @@ func (s *Server) Move(from, to string, uids ...uint32) []uint32 {
 	return moved
 }
 
-// HideCopyUIDs makes the server leave COPYUID out of its answers to COPY,
-// as a server without UIDPLUS may, so that a client cannot tell where the
-// copies went.
+// HideCopyUIDs makes the server leave COPYUID and APPENDUID out of its
+// answers to COPY and APPEND, as a server without UIDPLUS may, so that a
+// client cannot tell where the messages went.
 func (s *Server) HideCopyUIDs(hide bool) {
 	s.mu.Lock()
 	s.noCopyID = hide
@@ -503,6 +503,17 @@ func (sess *session) Login(username, password string) error {
 
 func (sess *session) Copy(numSet imap.NumSet, dest string) (*imap.CopyData, error) {
 	data, err := sess.UserSession.Copy(numSet, dest)
+	sess.srv.mu.Lock()
+	hide := sess.srv.noCopyID
+	sess.srv.mu.Unlock()
+	if hide {
+		return nil, err
+	}
+	return data, err
+}
+
+func (sess *session) Append(mailbox string, r imap.LiteralReader, options *imap.AppendOptions) (*imap.AppendData, error) {
+	data, err := sess.UserSession.Append(mailbox, r, options)
 	sess.srv.mu.Lock()
 	hide := sess.srv.noCopyID
 	sess.srv.mu.Unlock()
