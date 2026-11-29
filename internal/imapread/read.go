@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -384,4 +385,47 @@ func (c *conn) contentDo(action string, fn func() error) error {
 	default:
 		return fmt.Errorf("%w while %s", errContent, action)
 	}
+}
+
+// Quota is one limit the server sets on the mailbox (RFC 9208).
+type Quota struct {
+	// Root names the quota on the server.
+	Root string
+
+	// Resource is what it limits: "STORAGE", in units of 1024 octets,
+	// "MESSAGE", a number of messages, or another the server names.
+	Resource string
+
+	Usage, Limit int64
+}
+
+// ErrNoQuota is returned by Quotas for a server without the QUOTA
+// extension.
+var ErrNoQuota = errors.New("the server does not offer QUOTA")
+
+// Quotas returns the limits that apply to the inbox, which on the usual
+// server are those of the whole mailbox.
+func (r *Reader) Quotas(ctx context.Context) ([]Quota, error) {
+	var out []Quota
+	err := r.with(ctx, func(c *conn) error {
+		if !c.caps.Has(imap.CapQuota) {
+			return ErrNoQuota
+		}
+		var data []imapclient.QuotaData
+		err := c.Do("reading the quotas", func() (err error) {
+			data, err = c.Client.GetQuotaRoot("INBOX").Wait()
+			return err
+		})
+		if err != nil {
+			return err
+		}
+		for _, d := range data {
+			for _, res := range slices.Sorted(maps.Keys(d.Resources)) {
+				v := d.Resources[res]
+				out = append(out, Quota{Root: d.Root, Resource: strings.ToUpper(string(res)), Usage: v.Usage, Limit: v.Limit})
+			}
+		}
+		return nil
+	})
+	return out, err
 }

@@ -329,7 +329,7 @@ func TestSearch(t *testing.T) {
 
 // readOnly lists the commands the reader may send. None of them changes
 // the mailbox.
-var readOnly = []string{"CAPABILITY", "AUTHENTICATE", "LOGIN", "LIST", "STATUS", "EXAMINE", "UID FETCH", "UID SEARCH", "LOGOUT"}
+var readOnly = []string{"CAPABILITY", "AUTHENTICATE", "LOGIN", "LIST", "STATUS", "EXAMINE", "UID FETCH", "UID SEARCH", "GETQUOTAROOT", "LOGOUT"}
 
 // The reader never changes the mailbox: it sends no other commands, and it
 // fetches content only with BODY.PEEK, which leaves \Seen alone.
@@ -543,5 +543,39 @@ func TestKeepsAnUnreadableAnswerOutOfErrors(t *testing.T) {
 				t.Errorf("after %s: %q", answer, text)
 			}
 		}
+	}
+}
+
+func TestQuotas(t *testing.T) {
+	srv := imaptest.NewScripted(t, func(c *imaptest.Conn) {
+		c.Send("* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN QUOTA] ready")
+		c.Serve(func(name, args string) []string {
+			switch name {
+			case "AUTHENTICATE":
+				return []string{"{tag} OK [CAPABILITY IMAP4rev1 QUOTA] logged in"}
+			case "GETQUOTAROOT":
+				return []string{
+					`* QUOTAROOT INBOX "User quota"`,
+					`* QUOTA "User quota" (STORAGE 1024 5120 MESSAGE 12 1000)`,
+					"{tag} OK done",
+				}
+			}
+			return nil
+		})
+	})
+	r, _ := newReader(t, srv, "pw")
+	got, err := r.Quotas(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Quota{{Root: "User quota", Resource: "MESSAGE", Usage: 12, Limit: 1000}, {Root: "User quota", Resource: "STORAGE", Usage: 1024, Limit: 5120}}
+	if !slices.Equal(got, want) {
+		t.Errorf("quotas %+v", got)
+	}
+
+	plain := imaptest.NewServer(t)
+	r, _ = newReader(t, plain, imaptest.Password)
+	if _, err := r.Quotas(context.Background()); !errors.Is(err, ErrNoQuota) {
+		t.Errorf("without QUOTA: %v", err)
 	}
 }

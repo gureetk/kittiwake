@@ -127,6 +127,7 @@ type fixture struct {
 	stale    atomic.Int64
 	reader   *imapread.Reader
 	smtp     *smtptest.Server
+	src      *Source
 
 	changedMu sync.Mutex
 	changed   []string // folders Email/set asked to have synced
@@ -242,6 +243,7 @@ func newFixtureWith(t *testing.T, opts fixtureOptions) *fixture {
 			f.changedMu.Unlock()
 		}
 	}
+	f.src = src
 	limits := opts.limits
 	if limits == (jmap.Limits{}) {
 		limits = jmap.DefaultLimits
@@ -306,8 +308,14 @@ func (f *fixture) call(name string, args map[string]any) (string, map[string]any
 // request sends method calls and returns the responses.
 func (f *fixture) request(calls []any) [][]any {
 	f.t.Helper()
+	return f.requestUsing([]string{jmap.CapCore, jmap.CapMail, CapSubmission}, calls)
+}
+
+// requestUsing sends method calls with the given capabilities.
+func (f *fixture) requestUsing(using []string, calls []any) [][]any {
+	f.t.Helper()
 	body, _ := json.Marshal(map[string]any{
-		"using":       []string{jmap.CapCore, jmap.CapMail, CapSubmission},
+		"using":       using,
 		"methodCalls": calls,
 	})
 	req, _ := http.NewRequest("POST", f.http.URL+"/jmap/api", bytes.NewReader(body))
