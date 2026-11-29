@@ -96,4 +96,16 @@ CREATE TABLE horizons (
     PRIMARY KEY (account, type)
 ) WITHOUT ROWID;
 `,
+
+	// 2: passwords for the devices that sign in to the JMAP server.
+	`
+CREATE TABLE devices (
+    account   INTEGER NOT NULL REFERENCES accounts(account) ON DELETE CASCADE,
+    name      TEXT NOT NULL,         -- the label the operator gave the device
+    hash      BLOB NOT NULL UNIQUE,  -- lookup hash of its password
+    created   INTEGER NOT NULL,      -- Unix seconds
+    last_used INTEGER,               -- Unix seconds, to the hour
+    PRIMARY KEY (account, name)
+) WITHOUT ROWID;
+`,
 }
