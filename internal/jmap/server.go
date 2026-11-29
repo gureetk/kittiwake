@@ -109,6 +109,7 @@ type Server struct {
 	methods      map[string]method
 	capabilities map[string]any // server-level capability objects
 	extra        map[string]Handler
+	streams      map[string]Handler
 
 	requests chan struct{} // one per request being served
 	failures *limiter
@@ -158,6 +159,7 @@ func New(opts Options) (*Server, error) {
 		log:      logger,
 		methods:  make(map[string]method),
 		extra:    make(map[string]Handler),
+		streams:  make(map[string]Handler),
 		requests: make(chan struct{}, limits.MaxConcurrentRequests),
 		failures: newLimiter(failureBurst, failureEvery),
 	}
@@ -203,6 +205,15 @@ func (s *Server) Handle(pattern string, h Handler) {
 	s.extra[method+" "+s.base+path] = h
 }
 
+// HandleStream adds an HTTP endpoint for signed-in users whose answer
+// stays open, such as an event source. Unlike one added with Handle, it
+// does not count against the requests a client may have under way, so
+// the handler has to limit itself. pattern is as for Handle.
+func (s *Server) HandleStream(pattern string, h Handler) {
+	method, path, _ := strings.Cut(pattern, " ")
+	s.streams[method+" "+s.base+path] = h
+}
+
 // SetCapability sets the server-level object announced for a capability.
 func (s *Server) SetCapability(capability string, object any) { s.capabilities[capability] = object }
 
@@ -220,6 +231,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST "+s.base+"/jmap/api", s.authed(s.serveAPI))
 	for pattern, h := range s.extra {
 		mux.HandleFunc(pattern, s.authed(h))
+	}
+	for pattern, h := range s.streams {
+		mux.HandleFunc(pattern, s.signedIn(h))
 	}
 	return headers(mux)
 }
@@ -263,8 +277,18 @@ func (u *User) Account(id string) (*Account, bool) {
 	return nil, false
 }
 
-// authed runs next for a request that signs in correctly, and answers 401
-// otherwise.
+// signedIn runs next for a request that signs in correctly, and answers
+// 401 otherwise.
+func (s *Server) signedIn(next Handler) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if u, ok := s.signIn(w, r); ok {
+			next(w, r, u)
+		}
+	}
+}
+
+// authed runs next for a request that signs in correctly, once one of the
+// request slots is free, and answers 401 for one that does not.
 func (s *Server) authed(next Handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		u, ok := s.signIn(w, r)
