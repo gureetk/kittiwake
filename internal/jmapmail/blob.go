@@ -1,6 +1,8 @@
 package jmapmail
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -42,6 +44,73 @@ func parseBlob(blob string) (emailID, section string, ok bool) {
 	return "", "", false
 }
 
+// errNoBlob is what openBlob reports for a blob that is not there.
+var errNoBlob = errors.New("no such blob")
+
+// openBlob opens a blob's content: an upload, a whole message as stored,
+// or a part with its transfer encoding taken off.
+func openBlob(ctx context.Context, src *Source, blob string) (io.ReadCloser, error) {
+	if strings.HasPrefix(blob, "u") {
+		up, err := src.Index.Upload(ctx, blob)
+		if errors.Is(err, store.ErrNoUpload) {
+			return nil, errNoBlob
+		}
+		if err != nil {
+			return nil, err
+		}
+		return io.NopCloser(bytes.NewReader(up.Data)), nil
+	}
+	emailID, section, ok := parseBlob(blob)
+	if !ok {
+		return nil, errNoBlob
+	}
+	emails, _, err := src.Index.Emails(ctx, []string{emailID})
+	if err != nil {
+		return nil, err
+	}
+	if len(emails) != 1 {
+		return nil, errNoBlob
+	}
+	e := emails[0]
+	boxes, _, _, err := src.Index.Mailboxes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var box *store.Mailbox
+	for i := range boxes {
+		if boxes[i].ID == e.MailboxID {
+			box = &boxes[i]
+		}
+	}
+	if box == nil {
+		return nil, errNoBlob
+	}
+
+	s := imapread.Section{}
+	encoding := ""
+	if section != "" {
+		g := &getter{ctx: ctx, src: src, boxes: map[string]store.Mailbox{box.ID: *box}}
+		sum, err := g.summary(e)
+		if err != nil {
+			return nil, err
+		}
+		p := sum.Structure.find(section)
+		if p == nil {
+			return nil, errNoBlob
+		}
+		s.Part, _ = sectionPath(section)
+		encoding = p.Encoding
+	}
+	body, err := src.Reader.Open(ctx, box.Name, box.UIDValidity, e.UID, s)
+	if err != nil {
+		return nil, err
+	}
+	return struct {
+		io.Reader
+		io.Closer
+	}{decodeTransfer(encoding, body), body}, nil
+}
+
 // download serves GET /jmap/download/{account}/{blob}/{name}?type= (RFC
 // 8620, section 6.2).
 func download(w http.ResponseWriter, r *http.Request, u *jmap.User) {
@@ -51,52 +120,15 @@ func download(w http.ResponseWriter, r *http.Request, u *jmap.User) {
 		return
 	}
 	src := source(a)
-	emailID, section, ok := parseBlob(r.PathValue("blob"))
-	if src == nil || !ok {
+	if src == nil {
 		http.Error(w, "no such blob", http.StatusNotFound)
 		return
 	}
-	ctx := r.Context()
-	emails, _, err := src.Index.Emails(ctx, []string{emailID})
-	if err != nil || len(emails) != 1 {
+	body, err := openBlob(r.Context(), src, r.PathValue("blob"))
+	if errors.Is(err, errNoBlob) {
 		http.Error(w, "no such blob", http.StatusNotFound)
 		return
 	}
-	e := emails[0]
-	boxes, _, _, err := src.Index.Mailboxes(ctx)
-	if err != nil {
-		http.Error(w, "the server could not find the blob", http.StatusInternalServerError)
-		return
-	}
-	var box *store.Mailbox
-	for i := range boxes {
-		if boxes[i].ID == e.MailboxID {
-			box = &boxes[i]
-		}
-	}
-	if box == nil {
-		http.Error(w, "no such blob", http.StatusNotFound)
-		return
-	}
-
-	s := imapread.Section{}
-	encoding := ""
-	if section != "" {
-		g := &getter{ctx: ctx, src: src, boxes: map[string]store.Mailbox{box.ID: *box}}
-		sum, err := g.summary(e)
-		if err != nil {
-			blobError(w, src, err)
-			return
-		}
-		p := sum.Structure.find(section)
-		if p == nil {
-			http.Error(w, "no such blob", http.StatusNotFound)
-			return
-		}
-		s.Part, _ = sectionPath(section)
-		encoding = p.Encoding
-	}
-	body, err := src.Reader.Open(ctx, box.Name, box.UIDValidity, e.UID, s)
 	if err != nil {
 		blobError(w, src, err)
 		return
@@ -115,7 +147,7 @@ func download(w http.ResponseWriter, r *http.Request, u *jmap.User) {
 	h.Set("Content-Type", contentType)
 	h.Set("Content-Disposition", contentDisposition(r.PathValue("name")))
 	h.Set("Content-Security-Policy", "default-src 'none'; sandbox")
-	if _, err := io.Copy(w, decodeTransfer(encoding, body)); err != nil {
+	if _, err := io.Copy(w, body); err != nil {
 		return // the client went away, or the server did; nothing more to say
 	}
 }

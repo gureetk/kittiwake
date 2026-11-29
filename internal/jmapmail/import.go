@@ -198,51 +198,7 @@ func importOne(ctx context.Context, src *Source, boxes map[string]store.Mailbox,
 		return nil, &setError{Type: "invalidEmail", Description: "the blob is not a message: it has no header, or no blank line after it"}, nil
 	}
 
-	flags := make([]string, 0, len(kw))
-	for k := range kw {
-		flags = append(flags, imapFlag(k))
-	}
-	slices.Sort(flags)
-	added, err := src.Writer.Append(ctx, box.Name, flags, received, int64(len(up.Data)), bytes.NewReader(up.Data))
-	if err != nil {
-		return nil, nil, err
-	}
-	if src.SyncFolders == nil {
-		return nil, nil, errors.New("the account cannot sync a folder on request")
-	}
-	if err := src.SyncFolders(ctx, box.Name); err != nil {
-		return nil, nil, err
-	}
-
-	id := ""
-	if added.UID != 0 {
-		_, uids, err := src.Index.Folder(ctx, box.Name)
-		if err != nil {
-			return nil, nil, err
-		}
-		if m, ok := uids[added.UID]; ok {
-			id = m.ID
-		}
-	}
-	if id == "" && messageID != "" {
-		found, ok, err := src.Index.FindMessage(ctx, box.ID, messageID, int64(len(up.Data)))
-		if err != nil {
-			return nil, nil, err
-		}
-		if ok {
-			id = found
-		}
-	}
-	if id == "" {
-		// Added, but where is unknown: the server gave no UID and the
-		// message has no Message-ID to find it by. It shows up as new.
-		return nil, &setError{Type: "serverFail", Description: "the message was added, but the server did not say where; it will show up as a new message"}, nil
-	}
-	got, _, err := src.Index.Emails(ctx, []string{id})
-	if err != nil || len(got) != 1 {
-		return nil, nil, fmt.Errorf("an imported message is not in the index: %w", err)
-	}
-	return map[string]any{"id": id, "blobId": messageBlob(id), "threadId": got[0].ThreadID, "size": got[0].Size}, nil, nil
+	return addMessage(ctx, src, box, kw, received, up.Data, messageID)
 }
 
 // checkMessage reports whether data looks like a message: a header that

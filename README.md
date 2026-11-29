@@ -8,7 +8,7 @@
 <p align="center">An IMAP to JMAP bridge with push, no Google required.</p>
 
 > [!WARNING]
-> Kittiwake is in early development. So far it can watch a mailbox, log the mail that arrives, send wake signals to a mail app, post notifications to ntfy, and serve the mailbox to a JMAP app, with push, where the app can mark, move and delete messages. Writing drafts, managing folders and sending mail over JMAP are still to come. This README describes what is being built, and the [roadmap](#roadmap) shows what exists.
+> Kittiwake is in early development. So far it can watch a mailbox, log the mail that arrives, send wake signals to a mail app, post notifications to ntfy, and serve the mailbox to a JMAP app, with push, where the app can mark, move and delete messages and save drafts. Managing folders and sending mail over JMAP are still to come. This README describes what is being built, and the [roadmap](#roadmap) shows what exists.
 
 ## What it is
 
@@ -201,7 +201,7 @@ A few more things to know:
 
 ### JMAP mode
 
-JMAP mode serves the mailbox to a JMAP mail app, such as [Sterna Mail](https://zff.dev/emon/sterna-mail) with a JMAP account. The app can read folders, message lists, search, messages with their attachments, and threads, and it can ask for what has changed since it last looked instead of reading everything again. It can mark messages read or flagged, move them and delete them, and add a message it has written, such as a draft, to a folder, and each change is made on the mail server at once. New mail, deletions and changes of flags made elsewhere show up within seconds in a watched folder; in other folders within a minute, or for flags within a quarter of an hour. Drafts, folder management and sending come in the next steps of the roadmap.
+JMAP mode serves the mailbox to a JMAP mail app, such as [Sterna Mail](https://zff.dev/emon/sterna-mail) with a JMAP account. The app can read folders, message lists, search, messages with their attachments, and threads, and it can ask for what has changed since it last looked instead of reading everything again. It can mark messages read or flagged, move them and delete them, and save messages it writes, such as drafts with attachments, to a folder, and each change is made on the mail server at once. New mail, deletions and changes of flags made elsewhere show up within seconds in a watched folder; in other folders within a minute, or for flags within a quarter of an hour. Folder management and sending come in the next steps of the roadmap.
 
 The app hears of changes by push, so it can stay closed: it subscribes through its UnifiedPush distributor, and Kittiwake posts an encrypted message there each time something it asked about changes. An app that keeps a connection open can use the event source instead, which needs no push server.
 
