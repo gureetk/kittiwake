@@ -1,0 +1,443 @@
+package jmapmail
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"maps"
+	"slices"
+	"sort"
+	"strings"
+	"unicode"
+
+	"github.com/gureetk/kittiwake/internal/imapread"
+	"github.com/gureetk/kittiwake/internal/jmap"
+	"github.com/gureetk/kittiwake/internal/store"
+)
+
+// mailboxSet is Mailbox/set (RFC 8621, section 2.5). A mailbox is a folder
+// on the server: making one is CREATE, renaming or moving it is RENAME,
+// and destroying it DELETE. Folders keep their ids through a rename.
+func mailboxSet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (any, error) {
+	var args struct {
+		AccountID             string                                `json:"accountId"`
+		IfInState             *string                               `json:"ifInState"`
+		Create                map[string]json.RawMessage            `json:"create"`
+		Update                map[string]map[string]json.RawMessage `json:"update"`
+		Destroy               []string                              `json:"destroy"`
+		OnDestroyRemoveEmails bool                                  `json:"onDestroyRemoveEmails"`
+	}
+	if err := c.Decode(&args); err != nil {
+		return nil, err
+	}
+	_, src, err := account(c, args.AccountID)
+	if err != nil {
+		return nil, err
+	}
+	if src.Writer == nil {
+		return nil, readOnly
+	}
+	if len(args.Create)+len(args.Update)+len(args.Destroy) > limits.MaxObjectsInSet {
+		return nil, &jmap.MethodError{Type: "requestTooLarge"}
+	}
+	if src.SyncFolders == nil {
+		return nil, errors.New("the account cannot sync folders on request")
+	}
+	oldState, err := src.Index.State(ctx, store.TypeMailbox)
+	if err != nil {
+		return nil, err
+	}
+	if args.IfInState != nil && *args.IfInState != oldState {
+		return nil, &jmap.MethodError{Type: "stateMismatch"}
+	}
+	m := &mailboxes{ctx: ctx, src: src}
+	if err := m.load(); err != nil {
+		return nil, err
+	}
+
+	// Creations may name a parent created in the same call, so they go in
+	// rounds until no more can be made.
+	created := map[string]any{}
+	notCreated := map[string]*setError{}
+	waiting := slices.Sorted(maps.Keys(args.Create))
+	for len(waiting) > 0 {
+		var later []string
+		for _, cid := range waiting {
+			obj, serr, err := m.create(c, args.Create[cid])
+			if err != nil {
+				return nil, fromServer(err)
+			}
+			if serr == errParentLater {
+				later = append(later, cid)
+				continue
+			}
+			if serr != nil {
+				notCreated[cid] = serr
+				continue
+			}
+			created[cid] = obj
+			c.Created(cid, obj["id"].(string))
+		}
+		if len(later) == len(waiting) {
+			for _, cid := range later {
+				notCreated[cid] = invalidProperty("parentId", "there is no mailbox with that parentId")
+			}
+			break
+		}
+		waiting = later
+	}
+
+	updated := map[string]any{}
+	notUpdated := map[string]*setError{}
+	for _, id := range slices.Sorted(maps.Keys(args.Update)) {
+		serr, err := m.update(c, id, args.Update[id])
+		if err != nil {
+			return nil, fromServer(err)
+		}
+		if serr != nil {
+			notUpdated[id] = serr
+			continue
+		}
+		updated[id] = nil
+	}
+
+	destroyed := []string{}
+	notDestroyed := map[string]*setError{}
+	// Deepest first, so that a folder and the folders in it can go
+	// together.
+	doomed := slices.Clone(args.Destroy)
+	sort.SliceStable(doomed, func(i, j int) bool { return m.depth(c, doomed[i]) > m.depth(c, doomed[j]) })
+	for _, id := range doomed {
+		resolved, serr, err := m.destroy(c, id, args.OnDestroyRemoveEmails)
+		if err != nil {
+			return nil, fromServer(err)
+		}
+		if serr != nil {
+			notDestroyed[id] = serr
+			continue
+		}
+		destroyed = append(destroyed, resolved)
+	}
+	if len(destroyed) > 0 {
+		// The index lets the folders go, with their messages.
+		if err := src.SyncFolders(ctx); err != nil {
+			return nil, fromServer(err)
+		}
+	}
+
+	newState, err := src.Index.State(ctx, store.TypeMailbox)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"accountId":    args.AccountID,
+		"oldState":     oldState,
+		"newState":     newState,
+		"created":      nullIfEmpty(created),
+		"updated":      nullIfEmpty(updated),
+		"destroyed":    nullIfEmptyList(destroyed),
+		"notCreated":   nullIfEmpty(notCreated),
+		"notUpdated":   nullIfEmpty(notUpdated),
+		"notDestroyed": nullIfEmpty(notDestroyed),
+	}, nil
+}
+
+// errParentLater marks a creation whose parent is made later in the call.
+var errParentLater = &setError{Type: "parentLater"}
+
+// mailboxes is the folders as one Mailbox/set sees them, kept up to date
+// as it changes them.
+type mailboxes struct {
+	ctx    context.Context
+	src    *Source
+	list   []store.Mailbox
+	counts map[string]store.Counts
+	delim  string
+}
+
+func (m *mailboxes) load() error {
+	list, counts, _, err := m.src.Index.Mailboxes(m.ctx)
+	if err != nil {
+		return err
+	}
+	m.list, m.counts = list, counts
+	m.delim = "/"
+	for _, b := range list {
+		if b.Delimiter != "" {
+			m.delim = b.Delimiter
+			break
+		}
+	}
+	return nil
+}
+
+func (m *mailboxes) byID(id string) (store.Mailbox, bool) {
+	for _, b := range m.list {
+		if b.ID == id {
+			return b, true
+		}
+	}
+	return store.Mailbox{}, false
+}
+
+func (m *mailboxes) byName(name string) (store.Mailbox, bool) {
+	for _, b := range m.list {
+		if b.Name == name {
+			return b, true
+		}
+	}
+	return store.Mailbox{}, false
+}
+
+// children reports whether a folder has folders in it.
+func (m *mailboxes) children(name string) bool {
+	return slices.ContainsFunc(m.list, func(b store.Mailbox) bool { return strings.HasPrefix(b.Name, name+m.delim) })
+}
+
+func (m *mailboxes) depth(c *jmap.Call, id string) int {
+	if r, ok := c.ResolveID(id); ok {
+		if b, ok := m.byID(r); ok {
+			return strings.Count(b.Name, m.delim)
+		}
+	}
+	return 0
+}
+
+// mailboxProps are the properties a client may give a mailbox. The others
+// are the server's.
+var mailboxProps = []string{"name", "parentId", "isSubscribed", "sortOrder", "role"}
+
+// validName reports whether a mailbox name can be a folder's last part.
+func (m *mailboxes) validName(name string) bool {
+	if name == "" || len(name) > 490 || strings.Contains(name, m.delim) || strings.TrimSpace(name) != name {
+		return false
+	}
+	return !strings.ContainsFunc(name, func(r rune) bool { return unicode.IsControl(r) || r == '*' || r == '%' })
+}
+
+// parentName resolves a parentId to the folder name under which a child
+// goes: "" for the top level.
+func (m *mailboxes) parentName(c *jmap.Call, raw json.RawMessage) (string, *setError) {
+	if raw == nil || isNull(raw) {
+		return "", nil
+	}
+	var id string
+	if err := json.Unmarshal(raw, &id); err != nil {
+		return "", invalidProperty("parentId", "parentId must be an id or null")
+	}
+	resolved, ok := c.ResolveID(id)
+	if !ok {
+		return "", errParentLater
+	}
+	p, ok := m.byID(resolved)
+	if !ok {
+		return "", invalidProperty("parentId", "there is no mailbox %q", id)
+	}
+	return p.Name, nil
+}
+
+func (m *mailboxes) fullName(parent, name string) string {
+	if parent == "" {
+		return name
+	}
+	return parent + m.delim + name
+}
+
+func (m *mailboxes) create(c *jmap.Call, raw json.RawMessage) (map[string]any, *setError, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
+		return nil, &setError{Type: "invalidProperties", Description: "a Mailbox is an object"}, nil
+	}
+	for name := range fields {
+		if !slices.Contains(mailboxProps, name) {
+			return nil, invalidProperty(name, "%s is set by the server", name), nil
+		}
+	}
+	if role, ok := fields["role"]; ok && !isNull(role) {
+		return nil, invalidProperty("role", "a role cannot be given to a folder here"), nil
+	}
+	var name string
+	if err := json.Unmarshal(fields["name"], &name); err != nil || !m.validName(name) {
+		return nil, invalidProperty("name", "a mailbox needs a name without %q, leading or trailing space, or control characters", m.delim), nil
+	}
+	parent, serr := m.parentName(c, fields["parentId"])
+	if serr != nil {
+		return nil, serr, nil
+	}
+	subscribe := false
+	if raw, ok := fields["isSubscribed"]; ok && !isNull(raw) {
+		if err := json.Unmarshal(raw, &subscribe); err != nil {
+			return nil, invalidProperty("isSubscribed", "isSubscribed must be true or false"), nil
+		}
+	}
+	full := m.fullName(parent, name)
+	if _, exists := m.byName(full); exists || strings.EqualFold(full, "INBOX") {
+		return nil, invalidProperty("name", "there is a mailbox with that name there already"), nil
+	}
+
+	if err := m.src.Writer.CreateFolder(m.ctx, full); err != nil {
+		return nil, nil, err
+	}
+	if subscribe {
+		if err := m.src.Writer.Subscribe(m.ctx, full, true); err != nil {
+			return nil, nil, err
+		}
+	}
+	if err := m.src.SyncFolders(m.ctx, full); err != nil {
+		return nil, nil, err
+	}
+	if err := m.load(); err != nil {
+		return nil, nil, err
+	}
+	box, ok := m.byName(full)
+	if !ok {
+		return nil, nil, errors.New("a folder just made is not in the index")
+	}
+	if subscribe && !box.Subscribed {
+		// A server without LIST-EXTENDED does not say, so the index is
+		// told.
+		if err := m.src.Index.SetSubscribed(m.ctx, box.ID, true); err != nil {
+			return nil, nil, err
+		}
+	}
+	obj := mailboxObjects([]store.Mailbox{box}, nil, true)[box.ID]
+	out := map[string]any{"id": box.ID}
+	for _, k := range []string{"role", "sortOrder", "totalEmails", "unreadEmails", "totalThreads", "unreadThreads", "myRights"} {
+		out[k] = obj[k]
+	}
+	out["isSubscribed"] = subscribe
+	return out, nil, nil
+}
+
+func (m *mailboxes) update(c *jmap.Call, id string, patch map[string]json.RawMessage) (*setError, error) {
+	resolved, ok := c.ResolveID(id)
+	if !ok {
+		return errNotFound, nil
+	}
+	box, ok := m.byID(resolved)
+	if !ok {
+		return errNotFound, nil
+	}
+	for name := range patch {
+		if !slices.Contains(mailboxProps, name) {
+			return invalidProperty(name, "%s is set by the server", name), nil
+		}
+	}
+	if raw, ok := patch["role"]; ok {
+		want := any(nil)
+		if box.Role != "" {
+			want = box.Role
+		}
+		var got any
+		if err := json.Unmarshal(raw, &got); err != nil || got != want {
+			return invalidProperty("role", "a folder's role cannot be changed here"), nil
+		}
+	}
+
+	// Where the folder is to be: its name and parent as they are, unless
+	// the patch changes them.
+	obj := mailboxObjects(m.list, nil, true)[box.ID]
+	name := obj["name"].(string)
+	parent := ""
+	if p, ok := obj["parentId"].(string); ok {
+		pb, _ := m.byID(p)
+		parent = pb.Name
+	}
+	if raw, ok := patch["name"]; ok {
+		if err := json.Unmarshal(raw, &name); err != nil || !m.validName(name) {
+			return invalidProperty("name", "a mailbox needs a name without %q, leading or trailing space, or control characters", m.delim), nil
+		}
+	}
+	if raw, ok := patch["parentId"]; ok {
+		p, serr := m.parentName(c, raw)
+		if serr == errParentLater {
+			serr = invalidProperty("parentId", "there is no mailbox with that parentId")
+		}
+		if serr != nil {
+			return serr, nil
+		}
+		if p == box.Name || strings.HasPrefix(p, box.Name+m.delim) {
+			return invalidProperty("parentId", "a mailbox cannot go inside itself"), nil
+		}
+		parent = p
+	}
+	full := m.fullName(parent, name)
+	if full != box.Name {
+		if box.Role == "inbox" {
+			return &setError{Type: "forbidden", Description: "the inbox cannot be renamed or moved"}, nil
+		}
+		if _, exists := m.byName(full); exists || strings.EqualFold(full, "INBOX") {
+			return invalidProperty("name", "there is a mailbox with that name there already"), nil
+		}
+		err := m.src.Writer.RenameFolder(m.ctx, box.Name, full)
+		if errors.Is(err, imapread.ErrNoFolder) {
+			m.stale(box.Name)
+			return errNotFound, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if err := m.src.Index.RenameMailbox(m.ctx, box.Name, full, m.delim); err != nil {
+			return nil, err
+		}
+		if err := m.load(); err != nil {
+			return nil, err
+		}
+		box, _ = m.byID(box.ID)
+	}
+
+	if raw, ok := patch["isSubscribed"]; ok {
+		var on bool
+		if err := json.Unmarshal(raw, &on); err != nil {
+			return invalidProperty("isSubscribed", "isSubscribed must be true or false"), nil
+		}
+		if on != box.Subscribed {
+			if err := m.src.Writer.Subscribe(m.ctx, box.Name, on); err != nil {
+				return nil, err
+			}
+			if err := m.src.Index.SetSubscribed(m.ctx, box.ID, on); err != nil {
+				return nil, err
+			}
+		}
+	}
+	// sortOrder is accepted and not kept: the server orders folders by
+	// role, as it reports.
+	return nil, nil
+}
+
+func (m *mailboxes) destroy(c *jmap.Call, id string, removeEmails bool) (string, *setError, error) {
+	resolved, ok := c.ResolveID(id)
+	if !ok {
+		return "", errNotFound, nil
+	}
+	box, ok := m.byID(resolved)
+	if !ok {
+		return "", errNotFound, nil
+	}
+	switch {
+	case box.Role == "inbox":
+		return "", &setError{Type: "forbidden", Description: "the inbox cannot be destroyed"}, nil
+	case m.children(box.Name):
+		return "", &setError{Type: "mailboxHasChild", Description: "the mailbox holds other mailboxes"}, nil
+	case m.counts[box.ID].Emails > 0 && !removeEmails:
+		return "", &setError{Type: "mailboxHasEmail", Description: "the mailbox holds messages; set onDestroyRemoveEmails to destroy them with it"}, nil
+	}
+	err := m.src.Writer.DeleteFolder(m.ctx, box.Name)
+	if errors.Is(err, imapread.ErrNoFolder) {
+		m.stale(box.Name)
+		return "", errNotFound, nil
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	m.list = slices.DeleteFunc(m.list, func(b store.Mailbox) bool { return b.ID == box.ID })
+	return box.ID, nil, nil
+}
+
+func (m *mailboxes) stale(folder string) {
+	if m.src.Changed != nil {
+		m.src.Changed(folder)
+	}
+}
+
+func isNull(raw json.RawMessage) bool { return strings.TrimSpace(string(raw)) == "null" }

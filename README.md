@@ -8,7 +8,7 @@
 <p align="center">An IMAP to JMAP bridge with push, no Google required.</p>
 
 > [!WARNING]
-> Kittiwake is in early development. So far it can watch a mailbox, log the mail that arrives, send wake signals to a mail app, post notifications to ntfy, and serve the mailbox to a JMAP app, with push, where the app can mark, move and delete messages and save drafts. Managing folders and sending mail over JMAP are still to come. This README describes what is being built, and the [roadmap](#roadmap) shows what exists.
+> Kittiwake is in early development. So far it can watch a mailbox, log the mail that arrives, send wake signals to a mail app, post notifications to ntfy, and serve the mailbox to a JMAP app, with push, where the app can mark, move and delete messages, save drafts and manage folders. Sending mail over JMAP is still to come. This README describes what is being built, and the [roadmap](#roadmap) shows what exists.
 
 ## What it is
 
@@ -71,7 +71,7 @@ Wake and Notify need only the first two parts, and open no listening port.
 - [x] **3. Notify mode.** ntfy notifications with three levels of detail.
 - [x] **4. JMAP: read.** Session, folders, message lists and bodies, attachments.
 - [x] **5. JMAP: sync and push.** Incremental changes, encrypted push subscriptions, EventSource.
-- [ ] **6. JMAP: write.** Flags, moves, deletes, drafts, folder management.
+- [x] **6. JMAP: write.** Flags, moves, deletes, drafts, folder management.
 - [ ] **7. JMAP: send.** Submission through the provider's SMTP, identities, Sent copies.
 - [ ] **8. Extras and hardening.** Provider-dependent features and a conformance test run.
 
@@ -201,7 +201,7 @@ A few more things to know:
 
 ### JMAP mode
 
-JMAP mode serves the mailbox to a JMAP mail app, such as [Sterna Mail](https://zff.dev/emon/sterna-mail) with a JMAP account. The app can read folders, message lists, search, messages with their attachments, and threads, and it can ask for what has changed since it last looked instead of reading everything again. It can mark messages read or flagged, move them and delete them, and save messages it writes, such as drafts with attachments, to a folder, and each change is made on the mail server at once. New mail, deletions and changes of flags made elsewhere show up within seconds in a watched folder; in other folders within a minute, or for flags within a quarter of an hour. Folder management and sending come in the next steps of the roadmap.
+JMAP mode serves the mailbox to a JMAP mail app, such as [Sterna Mail](https://zff.dev/emon/sterna-mail) with a JMAP account. The app can read folders, message lists, search, messages with their attachments, and threads, and it can ask for what has changed since it last looked instead of reading everything again. It can mark messages read or flagged, move them and delete them, save messages it writes, such as drafts with attachments, to a folder, and make, rename, move and delete folders. Each change is made on the mail server at once. New mail, deletions and changes of flags made elsewhere show up within seconds in a watched folder; in other folders within a minute, or for flags within a quarter of an hour. Sending comes in the next step of the roadmap.
 
 The app hears of changes by push, so it can stay closed: it subscribes through its UnifiedPush distributor, and Kittiwake posts an encrypted message there each time something it asked about changes. An app that keeps a connection open can use the event source instead, which needs no push server.
 
