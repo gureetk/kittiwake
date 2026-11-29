@@ -9,6 +9,23 @@
 # nothing listed no push message leaves at all.
 allowed_hosts = ["ntfy.example.org"]
 
+# The JMAP server, for accounts with an [account.jmap] section. Leave this out
+# if no account uses JMAP mode.
+#
+# [jmap]
+# # Where to listen, for plain HTTP. Put a reverse proxy that serves TLS in
+# # front: JMAP apps refuse a server without it.
+# listen = "127.0.0.1:8080"
+# # How apps reach the server through that proxy.
+# public_url = "https://mail.example.org"
+# # The index of the mailbox. A relative path is taken from the folder this
+# # file is in. It can be deleted while Kittiwake is stopped, to be built again.
+# index = "/var/lib/kittiwake/index.db"
+# # The key the index is encrypted with. Make it with:
+# #   kittiwake -config kittiwake.toml key generate
+# index_key_file = "/etc/kittiwake/index.key"
+# # index_key_env = "KITTIWAKE_INDEX_KEY"
+
 [[account]]
 # A short label for logs: a-z, 0-9, hyphen and underscore.
 name = "personal"
@@ -63,3 +80,9 @@ watch = ["INBOX"]
   # Whatever is shown passes through the push server and appears on the lock
   # screen, so the default is "none".
   content = "none"
+
+  # JMAP mode: the account is served to JMAP mail apps. Needs the [jmap]
+  # section above. Each device signs in with a password of its own, made with:
+  #   kittiwake -config kittiwake.toml device add personal phone
+  # [account.jmap]
+  # name = "Your Name"   # shown as the sender with your address; optional

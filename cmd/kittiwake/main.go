@@ -1,9 +1,13 @@
 // Command kittiwake watches IMAP mailboxes and tells a phone about new mail.
 //
-// At this stage it logs each new message it sees. For an account with wake
-// signals switched on it tells a mail app to check its mailbox, and for one
-// with notifications switched on it publishes a notification for the ntfy
-// app to show.
+// It logs each new message it sees. For an account with wake signals
+// switched on it tells a mail app to check its mailbox, and for one with
+// notifications switched on it publishes a notification for the ntfy app to
+// show. An account with JMAP switched on is served to JMAP mail apps.
+//
+// "kittiwake key generate" makes the key that the index of JMAP mode is
+// encrypted with, and "kittiwake device add|list|remove" manages the
+// passwords devices sign in to JMAP mode with.
 package main
 
 import (
@@ -63,10 +67,6 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 		return 2
 	}
-	if flags.NArg() > 0 {
-		fmt.Fprintf(stderr, "kittiwake: unexpected argument %q\n", flags.Arg(0))
-		return 2
-	}
 	var level slog.Level
 	if err := level.UnmarshalText([]byte(*logLevel)); err != nil {
 		fmt.Fprintf(stderr, "kittiwake: unknown log level %q\n", *logLevel)
@@ -77,10 +77,17 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
+	if flags.NArg() > 0 && flags.Arg(0) != "key" && flags.Arg(0) != "device" {
+		fmt.Fprintf(stderr, "kittiwake: unexpected argument %q\n", flags.Arg(0))
+		return 2
+	}
 	cfg, err := config.Load(*configPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "kittiwake: %v\n", err)
 		return 1
+	}
+	if flags.NArg() > 0 {
+		return command(ctx, cfg, flags.Args(), stdout, stderr)
 	}
 	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: level}))
 	for _, warning := range cfg.Warnings() {
@@ -97,7 +104,17 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		watchers  []*imapwatch.Watcher
 		wakers    []*wake.Waker
 		notifiers []*notify.Notifier
+		jmapSvc   *jmapService
 	)
+	for _, acct := range cfg.Accounts {
+		if acct.JMAPEnabled() && jmapSvc == nil {
+			if jmapSvc, err = newJMAP(cfg, logger); err != nil {
+				fmt.Fprintf(stderr, "kittiwake: %v\n", err)
+				return 1
+			}
+			defer jmapSvc.close()
+		}
+	}
 	for _, acct := range cfg.Accounts {
 		// A secret that cannot be read, or an address that may not be used,
 		// is better reported now than when the first mail arrives.
@@ -137,7 +154,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 				Username:  acct.Username,
 				Password:  acct.Password,
 				Folder:    folder,
-				OnEvent:   onEvent(logger, waker, notifier),
+				OnEvent:   onEvent(logger, waker, notifier, jmapSvc.trigger),
 				Details:   details,
 				Logger:    logger,
 				TLSConfig: testOnly.tlsConfig,
@@ -176,6 +193,13 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		go func() {
 			defer watching.Done()
 			w.Run(ctx)
+		}()
+	}
+	if jmapSvc != nil {
+		watching.Add(1)
+		go func() {
+			defer watching.Done()
+			jmapSvc.run(ctx, logger)
 		}()
 	}
 	<-ctx.Done()
@@ -240,12 +264,14 @@ func newNotifier(acct config.Account, sender *push.Sender, logger *slog.Logger) 
 // onEvent returns what is done with a watcher's events. New mail goes in the
 // event log, one line per batch, naming the messages by UID and nothing
 // else, and is handed to the notifier if there is one. And any event is a
-// reason to wake the mail app: a Resync means mail may have arrived unseen.
+// reason to wake the mail app, and to bring the JMAP index up to date: a
+// Resync means mail may have arrived unseen.
 //
 // A Resync brings no notification. There is nothing to say about mail that
 // may or may not have arrived.
-func onEvent(logger *slog.Logger, waker *wake.Waker, notifier *notify.Notifier) func(imapwatch.Event) {
+func onEvent(logger *slog.Logger, waker *wake.Waker, notifier *notify.Notifier, index func(account string)) func(imapwatch.Event) {
 	return func(e imapwatch.Event) {
+		index(e.Account)
 		if e.Kind == imapwatch.NewMail && len(e.UIDs) > 0 {
 			logger.Info("new mail",
 				"account", e.Account,

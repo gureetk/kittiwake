@@ -168,6 +168,14 @@ func TestFirstSweep(t *testing.T) {
 		t.Errorf("size %d, received %s", a.Size, a.Received)
 	}
 
+	if !strings.Contains(f.logs.String(), `msg="index ready" account=test folders=4 messages=2`) {
+		t.Errorf("no word that the index is ready:\n%s", f.logs)
+	}
+	f.sweep(true)
+	if n := strings.Count(f.logs.String(), "index ready"); n != 1 {
+		t.Errorf("the index was said to be ready %d times", n)
+	}
+
 	// The log names no subject, address or Message-ID.
 	for _, private := range []string{"Lunch", "alice", "a@example.org", "Some text"} {
 		if strings.Contains(f.logs.String(), private) {

@@ -200,6 +200,20 @@ func (s *Syncer) Sweep(ctx context.Context, full bool) error {
 		s.last[name] = statuses[name]
 	}
 	if full {
+		if s.lastFull.IsZero() {
+			// The first full sweep is the one that builds the index, which
+			// for a large mailbox takes a while; the operator wants to
+			// know when it is done.
+			_, counts, _, err := s.idx.Mailboxes(ctx)
+			if err == nil {
+				total := 0
+				for _, c := range counts {
+					total += c.Emails
+				}
+				s.log.Info("index ready", "folders", len(folders), "messages", total,
+					"took", time.Since(started).Round(time.Second).String())
+			}
+		}
 		s.lastFull = started
 	}
 	if sw.added+sw.vanished+sw.changed > 0 || full {
