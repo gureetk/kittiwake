@@ -62,6 +62,7 @@ type Server struct {
 	gate     chan struct{} // not nil while the server is held
 	muted    bool
 	details  detailMode
+	noCopyID bool // leave COPYUID out of answers to COPY
 
 	// folders lists the folders, with what the in-memory mailbox cannot
 	// say about them itself. See session.List.
@@ -354,6 +355,15 @@ func (s *Server) Move(from, to string, uids ...uint32) []uint32 {
 	return moved
 }
 
+// HideCopyUIDs makes the server leave COPYUID out of its answers to COPY,
+// as a server without UIDPLUS may, so that a client cannot tell where the
+// copies went.
+func (s *Server) HideCopyUIDs(hide bool) {
+	s.mu.Lock()
+	s.noCopyID = hide
+	s.mu.Unlock()
+}
+
 // DropConnections cuts every open connection without a goodbye.
 func (s *Server) DropConnections() {
 	s.mu.Lock()
@@ -489,6 +499,17 @@ func (sess *session) Login(username, password string) error {
 	}
 	sess.UserSession = imapmemserver.NewUserSession(sess.srv.user)
 	return nil
+}
+
+func (sess *session) Copy(numSet imap.NumSet, dest string) (*imap.CopyData, error) {
+	data, err := sess.UserSession.Copy(numSet, dest)
+	sess.srv.mu.Lock()
+	hide := sess.srv.noCopyID
+	sess.srv.mu.Unlock()
+	if hide {
+		return nil, err
+	}
+	return data, err
 }
 
 func (sess *session) Select(mailbox string, options *imap.SelectOptions) (*imap.SelectData, error) {

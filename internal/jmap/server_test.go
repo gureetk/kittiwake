@@ -258,7 +258,7 @@ func TestSession(t *testing.T) {
 	}
 	accounts := s["accounts"].(map[string]any)
 	acct := accounts[id].(map[string]any)
-	if acct["name"] != username || acct["isPersonal"] != true || acct["isReadOnly"] != true {
+	if acct["name"] != username || acct["isPersonal"] != true || acct["isReadOnly"] != false {
 		t.Errorf("account %v", acct)
 	}
 	if acct["accountCapabilities"].(map[string]any)[CapMail].(map[string]any)["maxMailboxesPerEmail"] != float64(1) {

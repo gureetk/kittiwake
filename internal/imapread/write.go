@@ -97,17 +97,20 @@ func (w *Writer) SetFlags(ctx context.Context, folder string, validity uint32, u
 }
 
 // Moved is where messages went: for each UID in the folder they left, the
-// UID in the folder they reached. It is nil when the server does not say
-// (it has neither MOVE nor UIDPLUS), and the folders have to be synced to
-// find out.
-type Moved map[uint32]uint32
+// UID in the folder they reached, under that folder's UIDVALIDITY. UIDs is
+// nil when the server does not say (it has neither MOVE nor UIDPLUS), and
+// the folders have to be synced to find out.
+type Moved struct {
+	UIDValidity uint32
+	UIDs        map[uint32]uint32
+}
 
 // Move moves messages to another folder: with MOVE where the server has
 // it, otherwise by copying them, marking the originals \Deleted and, where
 // the server can, expunging those by UID.
 func (w *Writer) Move(ctx context.Context, from string, validity uint32, uids []uint32, to string) (Moved, error) {
 	if len(uids) == 0 {
-		return Moved{}, nil
+		return Moved{UIDs: map[uint32]uint32{}}, nil
 	}
 	var moved Moved
 	err := w.r.with(ctx, func(c *conn) error {
@@ -124,7 +127,7 @@ func (w *Writer) Move(ctx context.Context, from string, validity uint32, uids []
 			if err != nil {
 				return moveError(err)
 			}
-			moved = pairs(data.SourceUIDs, data.DestUIDs)
+			moved = Moved{UIDValidity: data.UIDValidity, UIDs: pairs(data.SourceUIDs, data.DestUIDs)}
 			return nil
 		}
 		var data *imap.CopyData
@@ -135,7 +138,7 @@ func (w *Writer) Move(ctx context.Context, from string, validity uint32, uids []
 		if err != nil {
 			return moveError(err)
 		}
-		moved = pairs(data.SourceUIDs, data.DestUIDs)
+		moved = Moved{UIDValidity: data.UIDValidity, UIDs: pairs(data.SourceUIDs, data.DestUIDs)}
 		return c.remove(set)
 	})
 	return moved, err
@@ -152,7 +155,7 @@ func moveError(err error) error {
 }
 
 // pairs matches the UIDs a COPYUID response gives, in order.
-func pairs(from, to imap.NumSet) Moved {
+func pairs(from, to imap.NumSet) map[uint32]uint32 {
 	src, ok1 := from.(imap.UIDSet)
 	dst, ok2 := to.(imap.UIDSet)
 	if !ok1 || !ok2 {
@@ -163,7 +166,7 @@ func pairs(from, to imap.NumSet) Moved {
 	if !aok || !bok || len(a) != len(b) || len(a) == 0 {
 		return nil
 	}
-	out := make(Moved, len(a))
+	out := make(map[uint32]uint32, len(a))
 	for i := range a {
 		out[uint32(a[i])] = uint32(b[i])
 	}

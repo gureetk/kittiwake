@@ -97,7 +97,11 @@ func newJMAP(cfg *config.Config, sender *push.Sender, logger *slog.Logger) (*jma
 		accounts = append(accounts, &jmap.Account{
 			Name: acct.Name, Username: acct.Username, Index: idx,
 			Capabilities: jmapmail.AccountCapabilities(jmap.DefaultLimits),
-			Data:         &jmapmail.Source{Index: idx, Reader: reader, Stale: syncer.Trigger, Name: acct.JMAP.Name, Email: email},
+			Data: &jmapmail.Source{
+				Index: idx, Reader: reader, Writer: imapread.NewWriter(reader),
+				Stale: syncer.Trigger, Changed: syncer.TriggerFolder,
+				Name: acct.JMAP.Name, Email: email,
+			},
 		})
 	}
 

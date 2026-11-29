@@ -76,6 +76,9 @@ type Account struct {
 	// Data is for the methods registered on the server: whatever they need
 	// to serve the account.
 	Data any
+
+	// ReadOnly marks an account whose data cannot be changed.
+	ReadOnly bool
 }
 
 // ID returns the account's JMAP id.
@@ -424,7 +427,7 @@ func (s *Server) session(u *User) map[string]any {
 	accounts[a.ID()] = map[string]any{
 		"name":                a.Username,
 		"isPersonal":          true,
-		"isReadOnly":          true,
+		"isReadOnly":          a.ReadOnly,
 		"accountCapabilities": caps,
 	}
 	for c := range caps {

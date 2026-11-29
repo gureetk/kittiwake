@@ -21,6 +21,7 @@ import (
 
 	"github.com/emersion/go-imap/v2"
 
+	"github.com/gureetk/kittiwake/internal/imapread"
 	"github.com/gureetk/kittiwake/internal/imaptest"
 	"github.com/gureetk/kittiwake/internal/pushtest"
 	"github.com/gureetk/kittiwake/internal/webpush"
@@ -208,6 +209,26 @@ func TestJMAPMode(t *testing.T) {
 		ids, _ := r[0].([]any)[1].(map[string]any)["ids"].([]any)
 		return len(ids) == 1
 	})
+
+	// A change made through JMAP reaches the mail server.
+	ids := api(`[["Email/query",{"accountId":"` + account + `","filter":{"hasKeyword":"$flagged"}},"q"]]`)["methodResponses"].([]any)[0].([]any)[1].(map[string]any)["ids"].([]any)
+	set := api(`[["Email/set",{"accountId":"` + account + `","update":{"` + ids[0].(string) + `":{"keywords/$seen":true,"keywords/$flagged":null}}},"s"]]`)
+	if b, _ := json.Marshal(set["methodResponses"]); !strings.Contains(string(b), `"updated":{"`+ids[0].(string)+`":null}`) {
+		t.Fatalf("Email/set: %s", b)
+	}
+	reader, err := imapread.New(imapread.Options{Addr: srv.Addr(), Username: imaptest.Username,
+		Password: func() (string, error) { return imaptest.Password, nil }, TLSConfig: srv.TLSConfig()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	contents, err := reader.Contents(context.Background(), "INBOX")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if flags := strings.Join(contents.Flags[second], " "); flags != `\Seen` {
+		t.Errorf("the message's flags on the server: %q", flags)
+	}
 
 	cancel()
 	if code := <-exit; code != 0 {

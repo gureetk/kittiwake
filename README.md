@@ -8,7 +8,7 @@
 <p align="center">An IMAP to JMAP bridge with push, no Google required.</p>
 
 > [!WARNING]
-> Kittiwake is in early development. So far it can watch a mailbox, log the mail that arrives, send wake signals to a mail app, post notifications to ntfy, and serve the mailbox read-only to a JMAP app, with push. Changing and sending mail over JMAP are still to come. This README describes what is being built, and the [roadmap](#roadmap) shows what exists.
+> Kittiwake is in early development. So far it can watch a mailbox, log the mail that arrives, send wake signals to a mail app, post notifications to ntfy, and serve the mailbox to a JMAP app, with push, where the app can mark, move and delete messages. Writing drafts, managing folders and sending mail over JMAP are still to come. This README describes what is being built, and the [roadmap](#roadmap) shows what exists.
 
 ## What it is
 
@@ -201,7 +201,7 @@ A few more things to know:
 
 ### JMAP mode
 
-JMAP mode serves the mailbox to a JMAP mail app, such as [Sterna Mail](https://zff.dev/emon/sterna-mail) with a JMAP account. For now the app can read: folders, message lists, search, messages with their attachments, and threads, and it can ask for what has changed since it last looked instead of reading everything again. New mail, deletions and changes of flags in a watched folder show up within seconds; changes elsewhere within a minute, or for flags in folders that are not watched, within a quarter of an hour. Marking, moving, deleting and sending come in the next steps of the roadmap.
+JMAP mode serves the mailbox to a JMAP mail app, such as [Sterna Mail](https://zff.dev/emon/sterna-mail) with a JMAP account. The app can read folders, message lists, search, messages with their attachments, and threads, and it can ask for what has changed since it last looked instead of reading everything again. It can mark messages read or flagged, move them and delete them, and the change is made on the mail server at once. New mail, deletions and changes of flags made elsewhere show up within seconds in a watched folder; in other folders within a minute, or for flags within a quarter of an hour. Drafts, folder management and sending come in the next steps of the roadmap.
 
 The app hears of changes by push, so it can stay closed: it subscribes through its UnifiedPush distributor, and Kittiwake posts an encrypted message there each time something it asked about changes. An app that keeps a connection open can use the event source instead, which needs no push server.
 
@@ -228,7 +228,7 @@ JMAP mode listens for plain HTTP on your network. It needs a reverse proxy in fr
 - The index holds which message is where, its header fields and a summary of its structure, never the messages themselves. Folder names, header fields and the summaries are encrypted with the key. A copy of the index file, in a backup for instance, gives none of them away, but the key is on the same machine, so this does not protect against someone who controls it.
 - The index can be deleted at any time while Kittiwake is stopped. It is built again from the mailbox, and apps then start over with it.
 - Keep the key file private (`chmod 600`). Without it the index cannot be read; delete the index and make a new key if it is lost.
-- Kittiwake never changes the mailbox in this mode yet: folders are opened read-only and reading a message leaves it unread.
+- Kittiwake changes the mailbox only when the app asks. Reading a message leaves it unread on the server until the app marks it read. A message deleted in the app is deleted on the server for good; apps usually move it to the trash first. On a server without UIDPLUS, a deleted or moved message is only marked deleted there, since removing it would also remove what other mail programs have marked deleted; it disappears from the app at once, and from the server when another program empties the folder.
 - Push messages are encrypted to keys the app makes, so the push server cannot read them, and they only carry the new state of what changed: no subject, no sender. An app that offers no keys is refused, unless `allow_plaintext_push` is on.
 - A push subscription belongs to the device that made it and is removed with the device. It lasts 30 days at most; apps renew theirs.
 

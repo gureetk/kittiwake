@@ -3,7 +3,8 @@
 // and their attachments. It reads what it can from the index and fetches
 // the rest, such as the text of a message, from the mail server.
 //
-// This is the read-only part. Nothing here changes the mailbox.
+// Changes go through Email/set, which turns them into IMAP commands, and
+// into the index at once.
 package jmapmail
 
 import (
@@ -23,6 +24,15 @@ const CapSubmission = "urn:ietf:params:jmap:submission"
 type Source struct {
 	Index  *store.Account
 	Reader *imapread.Reader
+
+	// Writer changes the mailbox. Without it the account is read-only.
+	Writer *imapread.Writer
+
+	// Changed is called with a folder that has changed on the server in
+	// a way the index could not be told of at once, as after a move on a
+	// server that does not say where messages went. It should sync the
+	// folder soon. It may be nil.
+	Changed func(folder string)
 
 	// Stale is called when the mail server and the index disagree, as when
 	// a message the index has is no longer on the server. It should bring
@@ -50,6 +60,7 @@ func Register(s *jmap.Server) {
 	s.Register("Email/changes", jmap.CapMail, changes(store.TypeEmail, false))
 	s.Register("Thread/changes", jmap.CapMail, changes(store.TypeThread, false))
 	s.Register("Email/queryChanges", jmap.CapMail, emailQueryChanges)
+	s.Register("Email/set", jmap.CapMail, func(ctx context.Context, c *jmap.Call) (any, error) { return emailSet(ctx, c, limits) })
 	s.Handle("GET /jmap/download/{account}/{blob}/{name}", download)
 }
 
