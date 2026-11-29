@@ -1,0 +1,356 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"strings"
+	"time"
+)
+
+// Flags are the IMAP system flags the index keeps, as a bit set. A message
+// flagged \Deleted is not indexed at all: JMAP has no such state, and such a
+// message is on its way out.
+type Flags uint8
+
+const (
+	FlagSeen     Flags = 1 << iota // \Seen, JMAP's $seen
+	FlagFlagged                    // \Flagged, $flagged
+	FlagAnswered                   // \Answered, $answered
+	FlagDraft                      // \Draft, $draft
+)
+
+// Mailbox is a folder on the mail server as the index knows it.
+type Mailbox struct {
+	ID string
+
+	// Name is the folder's full IMAP name, with Delimiter between the levels
+	// of the hierarchy. Delimiter is empty on a server without one.
+	Name      string
+	Delimiter string
+
+	// Role is the JMAP role, such as "inbox" or "sent", or empty.
+	Role string
+
+	Subscribed bool
+
+	// Selectable is false for a folder that exists only to hold others.
+	Selectable bool
+
+	// UIDValidity is the generation of the folder the indexed UIDs belong
+	// to, SyncedUID the highest UID looked at so far, and ModSeq the
+	// folder's HIGHESTMODSEQ when it was last brought up to date, on a
+	// server that has one. All three are zero for a folder not yet synced.
+	UIDValidity uint32
+	SyncedUID   uint32
+	ModSeq      uint64
+}
+
+// Counts are the numbers JMAP gives for a mailbox.
+type Counts struct {
+	// Emails and Unread count messages, Threads and UnreadThreads count the
+	// threads that have a message in the mailbox. A message is unread when
+	// it is neither seen nor a draft, and a thread is unread when any of its
+	// messages is, wherever that message is.
+	Emails, Unread, Threads, UnreadThreads int
+}
+
+// Mailboxes returns every mailbox, the count for each that has any
+// messages, and the state for mailboxes, all as of one moment.
+func (a *Account) Mailboxes(ctx context.Context) ([]Mailbox, map[string]Counts, string, error) {
+	var (
+		list   []Mailbox
+		counts = make(map[string]Counts)
+		state  string
+	)
+	err := a.st.read(ctx, func(tx *sql.Tx) error {
+		var err error
+		if list, err = a.mailboxesIn(ctx, tx); err != nil {
+			return err
+		}
+		if err := a.countsIn(ctx, tx, counts); err != nil {
+			return err
+		}
+		state, err = a.stateIn(ctx, tx, TypeMailbox)
+		return err
+	})
+	if err != nil {
+		return nil, nil, "", err
+	}
+	return list, counts, state, nil
+}
+
+func (a *Account) mailboxesIn(ctx context.Context, tx *sql.Tx) ([]Mailbox, error) {
+	rows, err := tx.QueryContext(ctx,
+		`SELECT id, name, delimiter, role, subscribed, selectable, uidvalidity, synced_uid, modseq
+		 FROM mailboxes WHERE account = ? ORDER BY id`, a.key)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var list []Mailbox
+	for rows.Next() {
+		var (
+			m      Mailbox
+			sealed []byte
+		)
+		if err := rows.Scan(&m.ID, &sealed, &m.Delimiter, &m.Role, &m.Subscribed, &m.Selectable, &m.UIDValidity, &m.SyncedUID, &m.ModSeq); err != nil {
+			return nil, err
+		}
+		name, err := a.st.seal.open(sealed, a.sealContext("mailboxes.name", m.ID))
+		if err != nil {
+			return nil, err
+		}
+		m.Name = string(name)
+		list = append(list, m)
+	}
+	return list, rows.Err()
+}
+
+func (a *Account) countsIn(ctx context.Context, tx *sql.Tx, counts map[string]Counts) error {
+	unread := int(FlagSeen | FlagDraft)
+	rows, err := tx.QueryContext(ctx,
+		`SELECT mailbox, count(*), sum(flags & ? = 0), count(DISTINCT thread)
+		 FROM emails WHERE account = ? GROUP BY mailbox`, unread, a.key)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			id string
+			c  Counts
+		)
+		if err := rows.Scan(&id, &c.Emails, &c.Unread, &c.Threads); err != nil {
+			return err
+		}
+		counts[id] = c
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	rows.Close()
+
+	rows, err = tx.QueryContext(ctx,
+		`SELECT mailbox, count(DISTINCT thread) FROM emails
+		 WHERE account = ? AND thread IN (SELECT thread FROM emails WHERE account = ? AND flags & ? = 0)
+		 GROUP BY mailbox`, a.key, a.key, unread)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			id string
+			n  int
+		)
+		if err := rows.Scan(&id, &n); err != nil {
+			return err
+		}
+		c := counts[id]
+		c.UnreadThreads = n
+		counts[id] = c
+	}
+	return rows.Err()
+}
+
+// Email is a message as the index knows it.
+type Email struct {
+	ID        string
+	MailboxID string
+	ThreadID  string
+	UID       uint32
+
+	// Received is when the server received the message, Sent what its Date
+	// header says, or zero if it has none.
+	Received time.Time
+	Sent     time.Time
+
+	Size     int64
+	Flags    Flags
+	Keywords []string // other than the system flags, in lower case and sorted
+
+	// Header holds the header fields the index keeps, as they appear in the
+	// message. Summary is whatever was last saved with SetSummary, or nil.
+	Header  []byte
+	Summary []byte
+}
+
+// Emails returns the messages with the given ids that exist, in no
+// particular order, and the state for messages, as of one moment.
+func (a *Account) Emails(ctx context.Context, ids []string) ([]Email, string, error) {
+	var (
+		list  []Email
+		state string
+	)
+	err := a.st.read(ctx, func(tx *sql.Tx) error {
+		var err error
+		if list, err = a.emailsIn(ctx, tx, ids); err != nil {
+			return err
+		}
+		state, err = a.stateIn(ctx, tx, TypeEmail)
+		return err
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	return list, state, nil
+}
+
+func (a *Account) emailsIn(ctx context.Context, tx *sql.Tx, ids []string) ([]Email, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	rows, err := tx.QueryContext(ctx,
+		`SELECT id, mailbox, thread, uid, received, sent, size, flags, keywords, header, summary
+		 FROM emails WHERE account = ? AND id IN (SELECT value FROM json_each(?))`, a.key, jsonList(ids))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var list []Email
+	for rows.Next() {
+		var (
+			e        Email
+			received int64
+			sent     sql.NullInt64
+			keywords string
+			header   []byte
+			summary  []byte
+		)
+		if err := rows.Scan(&e.ID, &e.MailboxID, &e.ThreadID, &e.UID, &received, &sent, &e.Size, &e.Flags, &keywords, &header, &summary); err != nil {
+			return nil, err
+		}
+		e.Received = time.Unix(received, 0).UTC()
+		if sent.Valid {
+			e.Sent = time.Unix(sent.Int64, 0).UTC()
+		}
+		e.Keywords = splitKeywords(keywords)
+		if e.Header, err = a.st.seal.open(header, a.sealContext("emails.header", e.ID)); err != nil {
+			return nil, err
+		}
+		if summary != nil {
+			if e.Summary, err = a.st.seal.open(summary, a.sealContext("emails.summary", e.ID)); err != nil {
+				return nil, err
+			}
+		}
+		list = append(list, e)
+	}
+	return list, rows.Err()
+}
+
+// Threads returns the messages in each of the given threads that exist,
+// oldest first, and the state for threads, as of one moment.
+func (a *Account) Threads(ctx context.Context, ids []string) (map[string][]string, string, error) {
+	threads := make(map[string][]string)
+	var state string
+	err := a.st.read(ctx, func(tx *sql.Tx) error {
+		if len(ids) > 0 {
+			rows, err := tx.QueryContext(ctx,
+				`SELECT thread, id FROM emails
+				 WHERE account = ? AND thread IN (SELECT value FROM json_each(?))
+				 ORDER BY received, id`, a.key, jsonList(ids))
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var thread, id string
+				if err := rows.Scan(&thread, &id); err != nil {
+					return err
+				}
+				threads[thread] = append(threads[thread], id)
+			}
+			if err := rows.Err(); err != nil {
+				return err
+			}
+		}
+		var err error
+		state, err = a.stateIn(ctx, tx, TypeThread)
+		return err
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	return threads, state, nil
+}
+
+// SetSummary keeps what was worked out from a message's body, such as its
+// preview, so that it need not be fetched again. A message's content never
+// changes, so this is not a change to the message. A message that no longer
+// exists is ignored.
+func (a *Account) SetSummary(ctx context.Context, id string, summary []byte) error {
+	sealed := a.st.seal.seal(summary, a.sealContext("emails.summary", id))
+	_, err := a.st.db.ExecContext(ctx, "UPDATE emails SET summary = ? WHERE account = ? AND id = ?", sealed, a.key, id)
+	return err
+}
+
+// Indexed is what a folder sync needs to know about a message in the
+// index.
+type Indexed struct {
+	ID       string
+	Flags    Flags
+	Keywords []string
+}
+
+// Folder returns the index's view of one folder, by its IMAP name: the
+// mailbox, and the messages in it by UID. It returns nil for a folder the
+// index does not know.
+func (a *Account) Folder(ctx context.Context, name string) (*Mailbox, map[uint32]Indexed, error) {
+	var (
+		box  *Mailbox
+		uids map[uint32]Indexed
+	)
+	err := a.st.read(ctx, func(tx *sql.Tx) error {
+		list, err := a.mailboxesIn(ctx, tx)
+		if err != nil {
+			return err
+		}
+		for i := range list {
+			if list[i].Name == name {
+				box = &list[i]
+			}
+		}
+		if box == nil {
+			return nil
+		}
+		rows, err := tx.QueryContext(ctx,
+			"SELECT uid, id, flags, keywords FROM emails WHERE account = ? AND mailbox = ?", a.key, box.ID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		uids = make(map[uint32]Indexed)
+		for rows.Next() {
+			var (
+				uid      uint32
+				e        Indexed
+				keywords string
+			)
+			if err := rows.Scan(&uid, &e.ID, &e.Flags, &keywords); err != nil {
+				return err
+			}
+			e.Keywords = splitKeywords(keywords)
+			uids[uid] = e
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return box, uids, nil
+}
+
+// jsonList encodes ids for SQLite's json_each, which is how a list is
+// passed as one parameter.
+func jsonList(ids []string) string {
+	b, _ := json.Marshal(ids) // a []string always marshals
+	return string(b)
+}
+
+func splitKeywords(s string) []string {
+	if s == "" {
+		return []string{}
+	}
+	return strings.Split(s, " ")
+}

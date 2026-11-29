@@ -1,0 +1,288 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"strconv"
+	"strings"
+)
+
+// Type names a kind of JMAP object the index tracks changes for.
+type Type int
+
+const (
+	TypeMailbox Type = 1
+	TypeEmail   Type = 2
+	TypeThread  Type = 3
+)
+
+// defaultTombstones is how many destroyed objects of one type the log keeps
+// track of. Beyond that the oldest are forgotten, and a client whose state
+// is older than they are is told to start over. A full resync is cheap next
+// to a log that grows without end.
+const defaultTombstones = 10000
+
+// defaultMaxChanges is how many changes Changes returns when the caller
+// sets no limit.
+const defaultMaxChanges = 5000
+
+// ErrCannotCalculate is returned by Changes for a state it cannot work
+// from: one from an index that has since been built again, one older than
+// what the log remembers, or one that was never issued.
+var ErrCannotCalculate = errors.New("cannot calculate changes from that state")
+
+// Changes is what has happened to objects of one type since a state.
+type Changes struct {
+	OldState, NewState string
+
+	// HasMore reports that the list stops short, and that a call from
+	// NewState will return more.
+	HasMore bool
+
+	Created, Updated, Destroyed []string
+}
+
+// state turns a position in the log into a state string.
+func (s *Store) state(position int64) string {
+	return s.generation + "." + strconv.FormatInt(position, 10)
+}
+
+// position reads a state string made by state.
+func (s *Store) position(state string) (int64, bool) {
+	gen, num, ok := strings.Cut(state, ".")
+	if !ok || gen != s.generation {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(num, 10, 64)
+	if err != nil || n < 0 || strconv.FormatInt(n, 10) != num {
+		return 0, false
+	}
+	return n, true
+}
+
+// State returns the current state for objects of type t.
+func (a *Account) State(ctx context.Context, t Type) (string, error) {
+	var state string
+	err := a.st.read(ctx, func(tx *sql.Tx) (err error) {
+		state, err = a.stateIn(ctx, tx, t)
+		return err
+	})
+	return state, err
+}
+
+// stateIn returns the state for type t as tx sees it: the position of the
+// latest change to an object of that type.
+func (a *Account) stateIn(ctx context.Context, tx *sql.Tx, t Type) (string, error) {
+	var latest int64
+	err := tx.QueryRowContext(ctx, "SELECT coalesce(max(changed), 0) FROM changes WHERE account = ? AND type = ?", a.key, t).Scan(&latest)
+	if err != nil {
+		return "", err
+	}
+	return a.st.state(latest), nil
+}
+
+// Changes returns what has happened to objects of type t since the state
+// since, at most max of them. max of zero or less leaves the number to the
+// index.
+//
+// The log keeps only the latest change to each object, so an answer that
+// is cut short has to be cut with care. Each object is listed at the
+// position where the client first needs to hear of it: where it was created,
+// if that was after since, and where it last changed otherwise. An answer
+// that stops at some position has then told the client of every object
+// created up to there, so that a later answer may call any of them updated
+// or destroyed.
+func (a *Account) Changes(ctx context.Context, t Type, since string, max int) (*Changes, error) {
+	from, ok := a.st.position(since)
+	if !ok {
+		return nil, ErrCannotCalculate
+	}
+	if max <= 0 {
+		max = defaultMaxChanges
+	}
+
+	out := &Changes{OldState: since, Created: []string{}, Updated: []string{}, Destroyed: []string{}}
+	err := a.st.read(ctx, func(tx *sql.Tx) error {
+		var seq, horizon int64
+		if err := tx.QueryRowContext(ctx, "SELECT seq FROM accounts WHERE account = ?", a.key).Scan(&seq); err != nil {
+			return err
+		}
+		err := tx.QueryRowContext(ctx, "SELECT position FROM horizons WHERE account = ? AND type = ?", a.key, t).Scan(&horizon)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if from < horizon || from > seq {
+			return ErrCannotCalculate
+		}
+
+		rows, err := tx.QueryContext(ctx,
+			`SELECT id, created, changed, destroyed, CASE WHEN created > ?1 THEN created ELSE changed END AS heard
+			 FROM changes WHERE account = ?2 AND type = ?3 AND changed > ?1 ORDER BY heard`,
+			from, a.key, t)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+
+		reached := from // the position the answer covers up to
+		latest := from  // the latest change among all those listed
+		count := 0
+		for rows.Next() {
+			var (
+				id                      string
+				created, changed, heard int64
+				destroyed               bool
+			)
+			if err := rows.Scan(&id, &created, &changed, &destroyed, &heard); err != nil {
+				return err
+			}
+			// Each change has a position of its own, so the answer can stop
+			// after any one of them.
+			if count == max {
+				out.HasMore = true
+				break
+			}
+			reached, latest = heard, max64(latest, changed)
+			switch {
+			case created > from && destroyed:
+				continue // came and went in between: the client never saw it
+			case created > from:
+				out.Created = append(out.Created, id)
+			case destroyed:
+				out.Destroyed = append(out.Destroyed, id)
+			default:
+				out.Updated = append(out.Updated, id)
+			}
+			count++
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if out.HasMore {
+			out.NewState = a.st.state(reached)
+		} else {
+			// Everything is listed, as of its latest change.
+			out.NewState = a.st.state(latest)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func max64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+// change is what happened to an object.
+type change int
+
+const (
+	created change = iota
+	updated
+	destroyed
+)
+
+// txn is one write to an account's part of the index. It hands out
+// positions in the change log as it records changes.
+type txn struct {
+	a   *Account
+	ctx context.Context
+	tx  *sql.Tx
+	seq int64
+
+	// mailboxes whose contents changed, which counts as a change to the
+	// mailbox itself because its counts are part of it. Each is recorded
+	// once, when the write is finished.
+	touched map[string]bool
+}
+
+// begin starts a write, reading where the change log stands.
+func (a *Account) begin(ctx context.Context, tx *sql.Tx) (*txn, error) {
+	t := &txn{a: a, ctx: ctx, tx: tx, touched: make(map[string]bool)}
+	if err := tx.QueryRowContext(ctx, "SELECT seq FROM accounts WHERE account = ?", a.key).Scan(&t.seq); err != nil {
+		return nil, err
+	}
+	return t, nil
+}
+
+// record notes a change to an object at the next position in the log.
+func (t *txn) record(typ Type, id string, what change) error {
+	t.seq++
+	var err error
+	switch what {
+	case created:
+		_, err = t.tx.ExecContext(t.ctx,
+			"INSERT INTO changes (account, type, id, created, changed) VALUES (?, ?, ?, ?, ?)",
+			t.a.key, typ, id, t.seq, t.seq)
+	case updated:
+		_, err = t.tx.ExecContext(t.ctx,
+			"UPDATE changes SET changed = ? WHERE account = ? AND type = ? AND id = ?",
+			t.seq, t.a.key, typ, id)
+	case destroyed:
+		_, err = t.tx.ExecContext(t.ctx,
+			"UPDATE changes SET changed = ?, destroyed = 1 WHERE account = ? AND type = ? AND id = ?",
+			t.seq, t.a.key, typ, id)
+	}
+	return err
+}
+
+// touch notes that a mailbox's contents changed.
+func (t *txn) touch(mailbox string) { t.touched[mailbox] = true }
+
+// finish records the touched mailboxes, forgets the oldest destroyed
+// objects if there are too many, and saves the position reached.
+func (t *txn) finish() error {
+	for id := range t.touched {
+		var exists bool
+		err := t.tx.QueryRowContext(t.ctx,
+			"SELECT EXISTS (SELECT 1 FROM changes WHERE account = ? AND type = ? AND id = ? AND destroyed = 0)",
+			t.a.key, TypeMailbox, id).Scan(&exists)
+		if err != nil {
+			return err
+		}
+		if exists {
+			if err := t.record(TypeMailbox, id, updated); err != nil {
+				return err
+			}
+		}
+	}
+	for _, typ := range []Type{TypeMailbox, TypeEmail, TypeThread} {
+		if err := t.prune(typ); err != nil {
+			return err
+		}
+	}
+	_, err := t.tx.ExecContext(t.ctx, "UPDATE accounts SET seq = ? WHERE account = ?", t.seq, t.a.key)
+	return err
+}
+
+// prune forgets destroyed objects of type typ beyond the number the store
+// keeps, oldest first, and moves the horizon past them.
+func (t *txn) prune(typ Type) error {
+	var cut sql.NullInt64
+	err := t.tx.QueryRowContext(t.ctx,
+		"SELECT changed FROM changes WHERE account = ? AND type = ? AND destroyed = 1 ORDER BY changed DESC LIMIT 1 OFFSET ?",
+		t.a.key, typ, t.a.st.tombstones).Scan(&cut)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := t.tx.ExecContext(t.ctx,
+		"DELETE FROM changes WHERE account = ? AND type = ? AND destroyed = 1 AND changed <= ?",
+		t.a.key, typ, cut.Int64); err != nil {
+		return err
+	}
+	_, err = t.tx.ExecContext(t.ctx,
+		`INSERT INTO horizons (account, type, position) VALUES (?, ?, ?)
+		 ON CONFLICT (account, type) DO UPDATE SET position = max(position, excluded.position)`,
+		t.a.key, typ, cut.Int64)
+	return err
+}
