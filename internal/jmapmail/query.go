@@ -81,14 +81,34 @@ func emailQuery(ctx context.Context, c *jmap.Call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	ids, state, err := src.Index.Query(ctx, q)
-	if err != nil {
-		return nil, err
-	}
 
-	start, shown, err := page(ids, args.Position, args.Anchor, args.AnchorOffset, args.Limit, maxQueryLimit)
-	if err != nil {
-		return nil, err
+	var (
+		start, total int
+		shown        []string
+		state        string
+	)
+	if args.Anchor == nil && args.Position >= 0 {
+		// The usual call, for a page from a position, needs only that
+		// page read from the index.
+		var w store.Window
+		w, state, err = src.Index.QueryWindow(ctx, q, args.Position, pageLimit(args.Limit, maxQueryLimit), args.CalculateTotal)
+		if err != nil {
+			return nil, err
+		}
+		start, shown, total = w.Position, w.IDs, w.Total
+	} else {
+		// An anchor has to be found, and a position from the end needs
+		// the number of results: both work on the whole list.
+		var ids []string
+		ids, state, err = src.Index.Query(ctx, q)
+		if err != nil {
+			return nil, err
+		}
+		start, shown, err = page(ids, args.Position, args.Anchor, args.AnchorOffset, args.Limit, maxQueryLimit)
+		if err != nil {
+			return nil, err
+		}
+		total = len(ids)
 	}
 	out := map[string]any{
 		"accountId":           args.AccountID,
@@ -98,7 +118,7 @@ func emailQuery(ctx context.Context, c *jmap.Call) (any, error) {
 		"ids":                 shown,
 	}
 	if args.CalculateTotal {
-		out["total"] = len(ids)
+		out["total"] = total
 	}
 	if args.Limit == nil || *args.Limit > maxQueryLimit {
 		out["limit"] = maxQueryLimit
@@ -138,6 +158,15 @@ func page(ids []string, position int, anchor *string, anchorOffset int, limit *i
 		n = min(n, most)
 	}
 	return start, ids[start : start+n], nil
+}
+
+// pageLimit is the most ids page returns: limit if it is given, and no
+// more than most, which is above zero. limit is not negative.
+func pageLimit(limit *int, most int) int {
+	if limit == nil {
+		return most
+	}
+	return min(*limit, most)
 }
 
 // buildQuery turns the filter and sort of Email/query or queryChanges into

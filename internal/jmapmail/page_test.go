@@ -2,6 +2,8 @@ package jmapmail
 
 import (
 	"context"
+	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -62,6 +64,23 @@ func TestPage(t *testing.T) {
 	}
 	if start, got, err := page(nil, -1, nil, 0, num(3), 0); err != nil || start != 0 || len(got) != 0 {
 		t.Errorf("no results: from %d %v, %v", start, got, err)
+	}
+}
+
+// The limit a page from a position is read with is what page holds to.
+func TestPageLimit(t *testing.T) {
+	const most = 3
+	ids := []string{"a", "b", "c", "d", "e"}
+	num := func(n int) *int { return &n }
+	for _, limit := range []*int{nil, num(0), num(1), num(most), num(most + 1), num(math.MaxInt)} {
+		_, want, _ := page(ids, 0, nil, 0, limit, most)
+		if got := pageLimit(limit, most); got != len(want) {
+			asked := "none"
+			if limit != nil {
+				asked = fmt.Sprint(*limit)
+			}
+			t.Errorf("limit %s: %d, want %d", asked, got, len(want))
+		}
 	}
 }
 
@@ -159,4 +178,64 @@ func asStrings(v any) []string {
 		out = append(out, s)
 	}
 	return out
+}
+
+// Email/query reads only the page asked for when it can, and the whole
+// list when it needs it, for an anchor or a position from the end: either
+// way, each page and total is what paging the whole list gives.
+func TestEmailQueryPagesAgreeWithTheWholeList(t *testing.T) {
+	f := newFixture(t)
+	num := func(n int) *int { return &n }
+	for _, collapse := range []bool{false, true} {
+		base := map[string]any{"sort": []map[string]any{{"property": "receivedAt", "isAscending": false}}, "collapseThreads": collapse}
+		_, all := f.call("Email/query", maps.Clone(base))
+		full := asStrings(all["ids"])
+		if len(full) < 4 {
+			t.Fatalf("collapsed %v: %d messages", collapse, len(full))
+		}
+		type ask struct {
+			position int
+			anchor   *string
+			offset   int
+		}
+		var asks []ask
+		for position := -len(full) - 2; position <= len(full)+2; position++ {
+			asks = append(asks, ask{position: position})
+		}
+		for i := range full {
+			for _, offset := range []int{-2, 0, 1} {
+				asks = append(asks, ask{anchor: &full[i], offset: offset})
+			}
+		}
+		for _, a := range asks {
+			for _, limit := range []*int{nil, num(0), num(1), num(2), num(maxQueryLimit + 1)} {
+				for _, total := range []bool{false, true} {
+					args := maps.Clone(base)
+					args["position"], args["calculateTotal"] = a.position, total
+					if a.anchor != nil {
+						args["anchor"], args["anchorOffset"] = *a.anchor, a.offset
+					}
+					if limit != nil {
+						args["limit"] = *limit
+					}
+					name, out := f.call("Email/query", args)
+					start, want, err := page(full, a.position, a.anchor, a.offset, limit, maxQueryLimit)
+					if name != "Email/query" || err != nil {
+						t.Fatalf("%v: %s %v, %v", args, name, out, err)
+					}
+					wantTotal, wantLimit := any(nil), any(nil)
+					if total {
+						wantTotal = float64(len(full))
+					}
+					if limit == nil || *limit > maxQueryLimit {
+						wantLimit = float64(maxQueryLimit)
+					}
+					if got := asStrings(out["ids"]); !slices.Equal(got, want) || out["position"] != float64(start) ||
+						out["total"] != wantTotal || out["limit"] != wantLimit || out["queryState"] != all["queryState"] {
+						t.Errorf("%v: %v; want from %d %v, total %v, limit %v", args, out, start, want, wantTotal, wantLimit)
+					}
+				}
+			}
+		}
+	}
 }

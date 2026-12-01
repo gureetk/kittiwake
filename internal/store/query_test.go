@@ -3,9 +3,14 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
+	"math"
 	"slices"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/ncruces/go-sqlite3"
 )
 
 // queryFixture indexes five messages in two folders and returns their ids
@@ -165,5 +170,207 @@ func TestQueryStateFollowsMessagesAndThreads(t *testing.T) {
 	record(t, a, &Written{Flags: []WrittenFlags{{ID: byUID(t, a, "INBOX")[1].ID, Flags: FlagSeen}}})
 	if got, email, thread := queryState(), state(t, a, TypeEmail), state(t, a, TypeThread); got != email || got == thread {
 		t.Errorf("after a message was read: query state %s, messages %s, threads %s", got, email, thread)
+	}
+}
+
+// windowFixture indexes a few hundred messages in three folders, in
+// threads that cross folders, with many of them received at the same
+// minute, of the same size, or sent at the same hour, so that the order
+// among equals is put to the test.
+func windowFixture(t *testing.T) (*Account, []string, map[string]string) {
+	_, a := open(t)
+	const n = 300
+	folders := []string{"INBOX", "Archive", "Lists"}
+	added := make(map[string][]NewEmail)
+	for i := range n {
+		e := newEmail(uint32(i+1), fmt.Sprintf("<%d@example.org>", i))
+		e.Received = t0.Add(time.Duration(i%40) * time.Minute)
+		e.Size = 1000 + int64(i%7)
+		if i%5 != 0 {
+			e.Sent = t0.Add(time.Duration(i%13) * time.Hour)
+		}
+		e.Flags = Flags(i % 4)
+		if i%3 == 0 {
+			e.Keywords = []string{"work"}
+		}
+		// Threads of one to six messages.
+		if root := i - i%(1+i%6); root != i {
+			e.References = []string{fmt.Sprintf("<%d@example.org>", root)}
+		}
+		folder := folders[i*7%len(folders)]
+		e.UID = uint32(len(added[folder]) + 1)
+		added[folder] = append(added[folder], e)
+	}
+	list := inbox()
+	list = append(list, FolderInfo{Name: "Lists", Delimiter: "/", Selectable: true})
+	b := &Batch{Folders: list}
+	for _, folder := range folders {
+		b.Syncs = append(b.Syncs, FolderSync{Name: folder, UIDValidity: 1, SyncedUID: uint32(len(added[folder])), Added: added[folder]})
+	}
+	apply(t, a, b)
+	all, _, err := a.Query(context.Background(), Query{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != n {
+		t.Fatalf("%d messages indexed, want %d", len(all), n)
+	}
+	return a, all, mailboxIDs(t, a)
+}
+
+// A window of a query is exactly that stretch of the whole list, whatever
+// the filter, the order, the stretch and whether threads are collapsed.
+func TestQueryWindowIsAStretchOfTheList(t *testing.T) {
+	a, all, box := windowFixture(t)
+	ctx := context.Background()
+	size := func(n int64) *int64 { return &n }
+	var some IDSet
+	for i, id := range all {
+		if i%3 != 1 {
+			some = append(some, id)
+		}
+	}
+	// The first few filters are tried with every order, the others with
+	// a few, which keeps the test quick enough to run often.
+	filters := []struct {
+		name string
+		f    Filter
+	}{
+		{"everything", nil},
+		{"inbox", Condition{InMailbox: box["INBOX"]}},
+		{"some in thread", Condition{SomeInThreadHaveKeyword: "work"}},
+		{"ids", Operator{Op: "AND", Conditions: []Filter{some, Condition{InMailboxOtherThan: []string{box["Lists"]}}}}},
+		{"archive", Condition{InMailbox: box["Archive"]}},
+		{"elsewhere", Condition{InMailboxOtherThan: []string{box["INBOX"]}}},
+		{"seen", Condition{HasKeyword: "$seen"}},
+		{"not work", Condition{NotKeyword: "work"}},
+		{"sizes and times", Condition{MinSize: size(1002), MaxSize: size(1006), After: t0.Add(5 * time.Minute), Before: t0.Add(30 * time.Minute)}},
+		{"none in thread", Condition{NoneInThreadHaveKeyword: "$flagged"}},
+		{"all in thread", Condition{AllInThreadHaveKeyword: "$seen"}},
+		{"and", Operator{Op: "AND", Conditions: []Filter{Condition{InMailbox: box["INBOX"]}, Condition{NotKeyword: "$seen"}}}},
+		{"or", Operator{Op: "OR", Conditions: []Filter{Condition{HasKeyword: "work"}, Condition{InMailbox: box["Archive"]}}}},
+		{"not", Operator{Op: "NOT", Conditions: []Filter{Condition{InMailbox: box["INBOX"]}}}},
+		{"no ids", IDSet{}},
+	}
+	sorts := [][]Sort{
+		nil,
+		{{Property: "receivedAt", Ascending: true}},
+		{{Property: "receivedAt"}},
+		{{Property: "sentAt", Ascending: true}},
+		{{Property: "sentAt"}},
+		{{Property: "size", Ascending: true}},
+		{{Property: "size"}},
+		{{Property: "size", Ascending: true}, {Property: "receivedAt"}},
+		{{Property: "sentAt"}, {Property: "size", Ascending: true}},
+	}
+	for i, f := range filters {
+		for j, s := range sorts {
+			if i >= 4 && j != 0 && j != 5 && j < 7 {
+				continue
+			}
+			for _, collapse := range []bool{false, true} {
+				q := Query{Filter: f.f, Sort: s, CollapseThreads: collapse}
+				full, state, err := a.Query(ctx, q)
+				if err != nil {
+					t.Fatal(err)
+				}
+				n := len(full)
+				for k, position := range []int{0, 1, 7, n - 1, n, math.MaxInt} {
+					if position < 0 {
+						continue
+					}
+					for l, limit := range []int{0, 1, 4, math.MaxInt} {
+						// With and without the total in turn, so that each
+						// position and each limit meets both.
+						total := (k+l)%2 == 0
+						what := fmt.Sprintf("%s, sorted %v, collapsed %v, from %d for %d, total %v", f.name, s, collapse, position, limit, total)
+						w, got, err := a.QueryWindow(ctx, q, position, limit, total)
+						if err != nil {
+							t.Fatalf("%s: %v", what, err)
+						}
+						start := min(position, n)
+						want := full[start : start+min(n-start, limit)]
+						wantTotal := -1
+						if total {
+							wantTotal = n
+						}
+						if w.Position != start || !slices.Equal(w.IDs, want) || w.IDs == nil || w.Total != wantTotal {
+							t.Fatalf("%s: from %d %v total %d; want from %d %v total %d", what, w.Position, w.IDs, w.Total, start, want, wantTotal)
+						}
+						if got != state {
+							t.Fatalf("%s: state %s, want %s", what, got, state)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// The fixture has the equals it is meant to have, among them some
+	// that differ in nothing a query sorts by.
+	sizes, times := make(map[int64]int), make(map[int64]int)
+	for _, e := range emails(t, a, all...) {
+		sizes[e.Size]++
+		times[e.Received.Unix()*10000+e.Size]++
+	}
+	if len(sizes) > 10 || len(times) == len(all) {
+		t.Fatalf("too few equals: %d sizes, %d received times and sizes for %d messages", len(sizes), len(times), len(all))
+	}
+	threads, _, err := a.Query(ctx, Query{CollapseThreads: true})
+	if err != nil || len(threads) > len(all)/2 {
+		t.Fatalf("%d threads for %d messages, %v", len(threads), len(all), err)
+	}
+}
+
+func TestQueryWindowRefusesANegativeStretch(t *testing.T) {
+	a, _, _ := queryFixture(t)
+	for _, w := range [][2]int{{-1, 1}, {0, -1}, {math.MinInt, 0}} {
+		if _, _, err := a.QueryWindow(context.Background(), Query{}, w[0], w[1], false); err == nil {
+			t.Errorf("a window from %d for %d", w[0], w[1])
+		}
+	}
+	if _, _, err := a.QueryWindow(context.Background(), Query{Sort: []Sort{{Property: "subject"}}}, 0, 1, false); !errors.Is(err, ErrUnsupportedSort) {
+		t.Errorf("sort by subject: %v", err)
+	}
+}
+
+// A window counts the results only when asked for their number, or when
+// it cannot tell otherwise whether they reach as far as it starts. SQLite
+// reports each statement as it starts.
+func TestQueryWindowCountsOnlyWhenItMust(t *testing.T) {
+	a, _, box := queryFixture(t)
+	ctx := context.Background()
+	var counts int
+	traceReads(t, a.st, sqlite3.TRACE_STMT, func(_ *sqlite3.Stmt, sql string) {
+		if strings.Contains(sql, "count(") {
+			counts++
+		}
+	})
+	inbox := Condition{InMailbox: box["INBOX"]}
+	for _, tt := range []struct {
+		name            string
+		q               Query
+		position, limit int
+		total, counts   bool
+	}{
+		{"a page", Query{Filter: inbox}, 0, 2, false, false},
+		{"a later page", Query{Filter: inbox}, 1, 1, false, false},
+		{"nothing to show", Query{Filter: IDSet{}}, 0, 2, false, false},
+		{"a page of threads", Query{CollapseThreads: true}, 0, 2, false, false},
+		{"no room among threads", Query{CollapseThreads: true}, 1, 0, false, false},
+		{"past the end of the threads", Query{CollapseThreads: true}, 9, 1, false, false},
+		{"every thread, with the total", Query{CollapseThreads: true}, 0, 9, true, false},
+		{"with the total", Query{Filter: inbox}, 0, 2, true, true},
+		{"threads with the total", Query{CollapseThreads: true}, 0, 1, true, true},
+		{"past the end", Query{Filter: inbox}, 9, 1, false, true},
+		{"no room", Query{Filter: inbox}, 1, 0, false, true},
+	} {
+		counts = 0
+		if _, _, err := a.QueryWindow(ctx, tt.q, tt.position, tt.limit, tt.total); err != nil {
+			t.Fatalf("%s: %v", tt.name, err)
+		}
+		if tt.counts && counts != 1 || !tt.counts && counts != 0 {
+			t.Errorf("%s: counted %d times", tt.name, counts)
+		}
 	}
 }

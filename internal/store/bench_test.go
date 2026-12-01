@@ -106,6 +106,23 @@ func BenchmarkAtSize(b *testing.B) {
 		_, _, err := a.Query(ctx, Query{Filter: Condition{InMailbox: inbox}, CollapseThreads: true})
 		return err
 	})
+	// The first page of the inbox, as a client asks for it, with and
+	// without threads collapsed and the total.
+	for _, collapse := range []bool{false, true} {
+		for _, total := range []bool{false, true} {
+			what := "QueryInboxPage"
+			if collapse {
+				what += "Threads"
+			}
+			if total {
+				what += "WithTotal"
+			}
+			run(what, func(int) error {
+				_, _, err := a.QueryWindow(ctx, Query{Filter: Condition{InMailbox: inbox}, CollapseThreads: collapse}, 0, 50, total)
+				return err
+			})
+		}
+	}
 	run("Emails50", func(i int) error {
 		from := i * 50 % (len(ids) - 50)
 		_, _, err := a.Emails(ctx, ids[from:from+50])
