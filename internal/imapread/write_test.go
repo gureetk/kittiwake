@@ -124,8 +124,9 @@ func TestMove(t *testing.T) {
 			if len(archive) != 2 {
 				t.Fatalf("Archive holds %v", archive)
 			}
-			if moved != nil {
-				if len(moved) != 2 || archive[moved[a]] == nil || archive[moved[b]] == nil || moved[a] == moved[b] {
+			if moved.UIDs != nil {
+				if len(moved.UIDs) != 2 || archive[moved.UIDs[a]] == nil || archive[moved.UIDs[b]] == nil || moved.UIDs[a] == moved.UIDs[b] ||
+					moved.UIDValidity != validity(t, r, "Archive") {
 					t.Errorf("moved %v, Archive %v", moved, archive)
 				}
 			}

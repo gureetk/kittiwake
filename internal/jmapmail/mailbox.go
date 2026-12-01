@@ -40,7 +40,7 @@ func mailboxGet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (any, err
 		return nil, err
 	}
 
-	all := mailboxObjects(boxes, counts)
+	all := mailboxObjects(boxes, counts, src.Writer != nil)
 	list := []map[string]any{}
 	notFound := []string{}
 	if args.IDs == nil {
@@ -65,7 +65,10 @@ func mailboxGet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (any, err
 // points to its parent. A folder whose parent the server does not list
 // hangs from the nearest ancestor it does, and its name keeps the parts in
 // between.
-func mailboxObjects(boxes []store.Mailbox, counts map[string]store.Counts) map[string]map[string]any {
+//
+// With writable, the messages in a mailbox that holds mail can be marked,
+// moved and deleted.
+func mailboxObjects(boxes []store.Mailbox, counts map[string]store.Counts, writable bool) map[string]map[string]any {
 	byName := make(map[string]store.Mailbox, len(boxes))
 	for _, b := range boxes {
 		byName[b.Name] = b
@@ -91,6 +94,7 @@ func mailboxObjects(boxes []store.Mailbox, counts map[string]store.Counts) map[s
 			order = o
 		}
 		n := counts[b.ID]
+		writable := writable && b.Selectable
 		out[b.ID] = map[string]any{
 			"id":            b.ID,
 			"name":          name,
@@ -101,14 +105,13 @@ func mailboxObjects(boxes []store.Mailbox, counts map[string]store.Counts) map[s
 			"unreadEmails":  n.Unread,
 			"totalThreads":  n.Threads,
 			"unreadThreads": n.UnreadThreads,
-			// Read-only for now: the mailbox can be read, if it holds
-			// mail at all, and nothing else.
+			// Folders themselves cannot be changed yet, nor mail sent.
 			"myRights": map[string]bool{
 				"mayReadItems":   b.Selectable,
-				"mayAddItems":    false,
-				"mayRemoveItems": false,
-				"maySetSeen":     false,
-				"maySetKeywords": false,
+				"mayAddItems":    writable,
+				"mayRemoveItems": writable,
+				"maySetSeen":     writable,
+				"maySetKeywords": writable,
 				"mayCreateChild": false,
 				"mayRename":      false,
 				"mayDelete":      false,

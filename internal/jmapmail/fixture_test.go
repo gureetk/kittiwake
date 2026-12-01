@@ -123,6 +123,29 @@ type fixture struct {
 	uids     map[string]uint32
 	logs     *logBuffer
 	stale    atomic.Int64
+	reader   *imapread.Reader
+
+	changedMu sync.Mutex
+	changed   []string // folders Email/set asked to have synced
+}
+
+// fixtureOptions changes what newFixture makes.
+type fixtureOptions struct {
+	writable bool       // give the account a writer
+	caps     []imap.Cap // more server capabilities
+}
+
+// newWritableFixture is newFixture with a writer, on a server with caps
+// beyond those newFixture gives.
+func newWritableFixture(t *testing.T, caps ...imap.Cap) *fixture {
+	return newFixtureWith(t, fixtureOptions{writable: true, caps: caps})
+}
+
+// changedFolders returns the folders Email/set asked to have synced.
+func (f *fixture) changedFolders() []string {
+	f.changedMu.Lock()
+	defer f.changedMu.Unlock()
+	return append([]string(nil), f.changed...)
 }
 
 type logBuffer struct {
@@ -144,9 +167,14 @@ func (b *logBuffer) String() string {
 
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
+	return newFixtureWith(t, fixtureOptions{})
+}
+
+func newFixtureWith(t *testing.T, opts fixtureOptions) *fixture {
+	t.Helper()
 	f := &fixture{t: t, logs: &logBuffer{}, uids: map[string]uint32{}}
 	logger := slog.New(slog.NewTextHandler(f.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	f.imap = imaptest.NewServer(t, imaptest.WithCaps(imap.CapListExtended, imap.CapSpecialUse))
+	f.imap = imaptest.NewServer(t, imaptest.WithCaps(append([]imap.Cap{imap.CapListExtended, imap.CapSpecialUse}, opts.caps...)...))
 	f.imap.CreateSpecialFolder("Sent", imap.MailboxAttrSent)
 	f.imap.CreateFolder("Projects/Garden")
 	f.imap.Subscribe("INBOX")
@@ -174,6 +202,7 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(reader.Close)
+	f.reader = reader
 	if f.sync, err = mailsync.New(mailsync.Options{Account: "personal", Index: f.idx, Reader: reader, Logger: logger}); err != nil {
 		t.Fatal(err)
 	}
@@ -182,11 +211,20 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 
+	src := &Source{Index: f.idx, Reader: reader, Name: "User", Email: imaptest.Username,
+		Stale: func() { f.stale.Add(1) }}
+	if opts.writable {
+		src.Writer = imapread.NewWriter(reader)
+		src.Changed = func(folder string) {
+			f.changedMu.Lock()
+			f.changed = append(f.changed, folder)
+			f.changedMu.Unlock()
+		}
+	}
 	acct := &jmap.Account{
 		Name: "personal", Username: imaptest.Username, Index: f.idx,
 		Capabilities: AccountCapabilities(jmap.DefaultLimits),
-		Data: &Source{Index: f.idx, Reader: reader, Name: "User", Email: imaptest.Username,
-			Stale: func() { f.stale.Add(1) }},
+		Data:         src, ReadOnly: !opts.writable,
 	}
 	if f.srv, err = jmap.New(jmap.Options{PublicURL: "https://mail.example.org", Accounts: []*jmap.Account{acct}, Logger: logger}); err != nil {
 		t.Fatal(err)
