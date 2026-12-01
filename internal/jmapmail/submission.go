@@ -86,23 +86,7 @@ func emailSubmissionGet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (
 	if err != nil {
 		return nil, err
 	}
-	list := []map[string]any{}
-	notFound := []string{}
-	if args.IDs == nil {
-		for _, s := range all {
-			list = append(list, pick(submissionObject(s), props))
-		}
-	} else {
-		for _, want := range *args.IDs {
-			i := slices.IndexFunc(all, func(s store.Submission) bool { return s.ID == want })
-			switch {
-			case i >= 0 && !slices.ContainsFunc(list, func(o map[string]any) bool { return o["id"] == want }):
-				list = append(list, pick(submissionObject(all[i]), props))
-			case i < 0 && !slices.Contains(notFound, want):
-				notFound = append(notFound, want)
-			}
-		}
-	}
+	list, notFound := getList(args.IDs, props, all, submissionObject)
 	return map[string]any{"accountId": args.AccountID, "state": state, "list": list, "notFound": notFound}, nil
 }
 
@@ -119,7 +103,7 @@ func emailSubmissionQuery(ctx context.Context, c *jmap.Call) (any, error) {
 	if args.Limit != nil && *args.Limit < 0 {
 		return nil, &jmap.MethodError{Type: "invalidArguments", Description: "limit is negative"}
 	}
-	match, err := submissionFilter(args.Filter, 0)
+	match, err := filterMatch(args.Filter, 0, submissionCondition)
 	if err != nil {
 		return nil, err
 	}
@@ -164,57 +148,9 @@ func emailSubmissionQuery(ctx context.Context, c *jmap.Call) (any, error) {
 	return out, nil
 }
 
-// submissionFilter reads a FilterOperator or FilterCondition (RFC 8620,
-// 5.5; RFC 8621, 7.3).
-func submissionFilter(raw json.RawMessage, depth int) (func(store.Submission) bool, error) {
-	if len(raw) == 0 || isNull(raw) {
-		return func(store.Submission) bool { return true }, nil
-	}
-	if depth > 10 {
-		return nil, unsupportedFilter("the filter is nested too deeply")
-	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
-		return nil, &jmap.MethodError{Type: "invalidArguments", Description: "a filter is an object"}
-	}
-	if op, ok := fields["operator"]; ok {
-		var f struct {
-			Operator   string            `json:"operator"`
-			Conditions []json.RawMessage `json:"conditions"`
-		}
-		if json.Unmarshal(op, &f.Operator) != nil || json.Unmarshal(fields["conditions"], &f.Conditions) != nil {
-			return nil, &jmap.MethodError{Type: "invalidArguments", Description: "a filter operator needs operator and conditions"}
-		}
-		var parts []func(store.Submission) bool
-		for _, cond := range f.Conditions {
-			m, err := submissionFilter(cond, depth+1)
-			if err != nil {
-				return nil, err
-			}
-			parts = append(parts, m)
-		}
-		switch f.Operator {
-		case "AND":
-			return func(s store.Submission) bool {
-				for _, p := range parts {
-					if !p(s) {
-						return false
-					}
-				}
-				return true
-			}, nil
-		case "OR":
-			return func(s store.Submission) bool {
-				return slices.ContainsFunc(parts, func(p func(store.Submission) bool) bool { return p(s) })
-			}, nil
-		case "NOT":
-			return func(s store.Submission) bool {
-				return !slices.ContainsFunc(parts, func(p func(store.Submission) bool) bool { return p(s) })
-			}, nil
-		}
-		return nil, unsupportedFilter("operator " + f.Operator)
-	}
-
+// submissionCondition reads a condition of an EmailSubmission/query
+// filter (RFC 8621, 7.3).
+func submissionCondition(fields map[string]json.RawMessage) ([]func(store.Submission) bool, error) {
 	var tests []func(store.Submission) bool
 	idList := func(name string, get func(store.Submission) string) error {
 		var ids []string
@@ -256,14 +192,7 @@ func submissionFilter(raw json.RawMessage, depth int) (func(store.Submission) bo
 			return nil, err
 		}
 	}
-	return func(s store.Submission) bool {
-		for _, t := range tests {
-			if !t(s) {
-				return false
-			}
-		}
-		return true
-	}, nil
+	return tests, nil
 }
 
 // submissionSort reads the sort of EmailSubmission/query: by emailId,

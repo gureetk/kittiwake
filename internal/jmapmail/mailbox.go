@@ -2,7 +2,6 @@ package jmapmail
 
 import (
 	"context"
-	"slices"
 	"strings"
 
 	"github.com/gureetk/kittiwake/internal/jmap"
@@ -41,21 +40,7 @@ func mailboxGet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (any, err
 	}
 
 	all := mailboxObjects(boxes, counts, src.Writer != nil, src.Sender != nil)
-	list := []map[string]any{}
-	notFound := []string{}
-	if args.IDs == nil {
-		for _, b := range boxes {
-			list = append(list, pick(all[b.ID], props))
-		}
-	} else {
-		for _, id := range *args.IDs {
-			if obj, ok := all[id]; ok {
-				list = append(list, pick(obj, props))
-			} else if !slices.Contains(notFound, id) {
-				notFound = append(notFound, id)
-			}
-		}
-	}
+	list, notFound := getList(args.IDs, props, boxes, func(b store.Mailbox) map[string]any { return all[b.ID] })
 	return map[string]any{"accountId": args.AccountID, "state": state, "list": list, "notFound": notFound}, nil
 }
 

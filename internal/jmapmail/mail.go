@@ -190,6 +190,39 @@ func pick(obj map[string]any, props []string) map[string]any {
 	return out
 }
 
+// getList answers the ids of a /get (RFC 8620, 5.1) from all there is,
+// each made an object by object. With no ids it lists every one, in order;
+// otherwise each id asked for once, in the list if there is such an object
+// and in notFound if not.
+func getList[T any](ids *[]string, props []string, all []T, object func(T) map[string]any) (list []map[string]any, notFound []string) {
+	list, notFound = []map[string]any{}, []string{}
+	byID := make(map[string]map[string]any, len(all))
+	for _, v := range all {
+		obj := object(v)
+		if ids == nil {
+			list = append(list, pick(obj, props))
+		} else if id, _ := obj["id"].(string); byID[id] == nil {
+			byID[id] = obj
+		}
+	}
+	if ids == nil {
+		return list, notFound
+	}
+	asked := map[string]bool{}
+	for _, id := range *ids {
+		if asked[id] {
+			continue
+		}
+		asked[id] = true
+		if obj, ok := byID[id]; ok {
+			list = append(list, pick(obj, props))
+		} else {
+			notFound = append(notFound, id)
+		}
+	}
+	return list, notFound
+}
+
 // tooLarge is the error for a /get that asks for more objects than the
 // server allows at once.
 var tooLarge = &jmap.MethodError{Type: "requestTooLarge"}

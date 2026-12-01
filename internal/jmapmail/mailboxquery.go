@@ -109,7 +109,7 @@ func mailboxQueryChanges(ctx context.Context, c *jmap.Call) (any, error) {
 // queryMailboxes returns the ids of the mailboxes a query matches, in its
 // order, and the mailbox state.
 func queryMailboxes(ctx context.Context, src *Source, args mailboxQueryArgs) ([]string, string, error) {
-	match, err := mailboxFilter(args.Filter, 0)
+	match, err := filterMatch(args.Filter, 0, mailboxCondition)
 	if err != nil {
 		return nil, "", err
 	}
@@ -213,49 +213,10 @@ func queryMailboxes(ctx context.Context, src *Source, args mailboxQueryArgs) ([]
 	return out, state, nil
 }
 
-// mailboxFilter reads a Mailbox/query filter: parentId, name (contained in
-// the name, without regard to case), role, hasAnyRole and isSubscribed,
-// joined by AND, OR and NOT.
-func mailboxFilter(raw json.RawMessage, depth int) (func(map[string]any) bool, error) {
-	if len(raw) == 0 || isNull(raw) {
-		return func(map[string]any) bool { return true }, nil
-	}
-	if depth > 10 {
-		return nil, unsupportedFilter("the filter is nested too deeply")
-	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
-		return nil, &jmap.MethodError{Type: "invalidArguments", Description: "a filter is an object"}
-	}
-	if op, ok := fields["operator"]; ok {
-		var operator string
-		var conditions []json.RawMessage
-		if json.Unmarshal(op, &operator) != nil || json.Unmarshal(fields["conditions"], &conditions) != nil {
-			return nil, &jmap.MethodError{Type: "invalidArguments", Description: "a filter operator needs operator and conditions"}
-		}
-		var parts []func(map[string]any) bool
-		for _, cond := range conditions {
-			m, err := mailboxFilter(cond, depth+1)
-			if err != nil {
-				return nil, err
-			}
-			parts = append(parts, m)
-		}
-		some := func(o map[string]any) bool {
-			return slices.ContainsFunc(parts, func(p func(map[string]any) bool) bool { return p(o) })
-		}
-		switch operator {
-		case "AND":
-			return func(o map[string]any) bool {
-				return !slices.ContainsFunc(parts, func(p func(map[string]any) bool) bool { return !p(o) })
-			}, nil
-		case "OR":
-			return some, nil
-		case "NOT":
-			return func(o map[string]any) bool { return !some(o) }, nil
-		}
-		return nil, unsupportedFilter("operator " + operator)
-	}
+// mailboxCondition reads a condition of a Mailbox/query filter: parentId,
+// name (contained in the name, without regard to case), role, hasAnyRole
+// and isSubscribed.
+func mailboxCondition(fields map[string]json.RawMessage) ([]func(map[string]any) bool, error) {
 	bad := func(name, what string) error {
 		return &jmap.MethodError{Type: "invalidArguments", Description: name + " is " + what}
 	}
@@ -297,9 +258,7 @@ func mailboxFilter(raw json.RawMessage, depth int) (func(map[string]any) bool, e
 			return nil, unsupportedFilter("no condition " + name)
 		}
 	}
-	return func(o map[string]any) bool {
-		return !slices.ContainsFunc(tests, func(t func(map[string]any) bool) bool { return !t(o) })
-	}, nil
+	return tests, nil
 }
 
 // blobCopy is Blob/copy (RFC 8620, 6.3). It copies between accounts, which
