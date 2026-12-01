@@ -34,6 +34,11 @@ type Source struct {
 	// folder soon. It may be nil.
 	Changed func(folder string)
 
+	// SyncFolders brings folders up to date in the index now, and returns
+	// once it has them, as after a message has been added to one. Importing
+	// needs it.
+	SyncFolders func(ctx context.Context, folders ...string) error
+
 	// Stale is called when the mail server and the index disagree, as when
 	// a message the index has is no longer on the server. It should bring
 	// the index up to date soon. It may be nil.
@@ -61,6 +66,8 @@ func Register(s *jmap.Server) {
 	s.Register("Thread/changes", jmap.CapMail, changes(store.TypeThread, false))
 	s.Register("Email/queryChanges", jmap.CapMail, emailQueryChanges)
 	s.Register("Email/set", jmap.CapMail, func(ctx context.Context, c *jmap.Call) (any, error) { return emailSet(ctx, c, limits) })
+	s.Register("Email/import", jmap.CapMail, func(ctx context.Context, c *jmap.Call) (any, error) { return emailImport(ctx, c, limits) })
+	s.Handle("POST /jmap/upload/{account}/", upload(limits))
 	s.Handle("GET /jmap/download/{account}/{blob}/{name}", download)
 }
 

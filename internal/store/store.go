@@ -43,8 +43,10 @@ type Store struct {
 	generation string
 
 	// tombstones is how many destroyed objects of each type the change log
-	// remembers. Tests lower it.
-	tombstones int
+	// remembers, and uploadLimit how many bytes of uploads an account may
+	// have. Tests lower them.
+	tombstones  int
+	uploadLimit int64
 
 	// waiting holds, for each account, a channel that is closed at the
 	// account's next change. See Account.Changed.
@@ -85,7 +87,7 @@ func Open(path string, key Key) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{db: db, seal: newSealer(key), tombstones: defaultTombstones, waiting: make(map[int64]chan struct{})}
+	s := &Store{db: db, seal: newSealer(key), tombstones: defaultTombstones, uploadLimit: MaxUploads, waiting: make(map[int64]chan struct{})}
 	if err := s.prepare(); err != nil {
 		db.Close()
 		return nil, err

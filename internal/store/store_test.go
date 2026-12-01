@@ -214,6 +214,9 @@ func TestSealedColumnsAreNotInTheFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := a.AddUpload(ctx, "message/rfc822", []byte("Subject: needle upload\r\n\r\nneedle body\r\n")); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := st.db.Exec("PRAGMA wal_checkpoint(FULL)"); err != nil {
 		t.Fatal(err)
 	}
