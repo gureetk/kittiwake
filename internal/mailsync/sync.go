@@ -171,7 +171,7 @@ func (s *Syncer) Sweep(ctx context.Context, full bool) error {
 		return errors.New("the server listed no inbox; the folder list is not trusted")
 	}
 	infos := folderInfos(folders)
-	boxes, _, _, err := s.idx.Mailboxes(ctx)
+	boxes, err := s.idx.Mailboxes(ctx)
 	if err != nil {
 		return err
 	}
@@ -235,7 +235,7 @@ func (s *Syncer) Sweep(ctx context.Context, full bool) error {
 			// The first full sweep is the one that builds the index, which
 			// for a large mailbox takes a while; the operator wants to
 			// know when it is done.
-			_, counts, _, err := s.idx.Mailboxes(ctx)
+			_, counts, _, err := s.idx.MailboxCounts(ctx)
 			if err == nil {
 				total := 0
 				for _, c := range counts {
@@ -267,7 +267,7 @@ func (s *Syncer) SyncFolders(ctx context.Context, names ...string) error {
 	if !slices.ContainsFunc(folders, func(f imapread.Folder) bool { return f.Name == "INBOX" }) {
 		return errors.New("the server listed no inbox; the folder list is not trusted")
 	}
-	boxes, _, _, err := s.idx.Mailboxes(ctx)
+	boxes, err := s.idx.Mailboxes(ctx)
 	if err != nil {
 		return err
 	}

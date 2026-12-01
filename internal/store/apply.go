@@ -423,11 +423,10 @@ func (ap *applier) place(add addition) error {
 		msgHash = hash
 	}
 	res, err := ap.tx.ExecContext(ap.ctx,
-		`INSERT INTO emails (account, id, mailbox, uid, thread, received, sent, size, flags, keywords, message_hash, header)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`INSERT INTO emails (account, id, mailbox, uid, thread, received, sent, size, flags, keywords, message_hash)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT (account, mailbox, uid) DO NOTHING`,
-		ap.a.key, id, add.mailbox, e.UID, thread, e.Received.Unix(), sent, e.Size, e.Flags, keywords, msgHash,
-		ap.a.st.seal.seal(e.Header, ap.a.sealContext("emails.header", id)))
+		ap.a.key, id, add.mailbox, e.UID, thread, e.Received.Unix(), sent, e.Size, e.Flags, keywords, msgHash)
 	if err != nil {
 		return err
 	}
@@ -435,6 +434,10 @@ func (ap *applier) place(add addition) error {
 		return err
 	} else if n == 0 {
 		return nil // cannot happen after the check above, but costs nothing
+	}
+	if _, err := ap.tx.ExecContext(ap.ctx, "INSERT INTO email_content (account, id, header) VALUES (?, ?, ?)",
+		ap.a.key, id, ap.a.st.seal.seal(e.Header, ap.a.sealContext(sealedHeader, id))); err != nil {
+		return err
 	}
 	if err := ap.record(TypeEmail, id, created); err != nil {
 		return err

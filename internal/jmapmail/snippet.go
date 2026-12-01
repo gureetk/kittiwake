@@ -62,7 +62,7 @@ func searchSnippetGet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (an
 	for _, e := range emails {
 		byID[e.ID] = e
 	}
-	boxes, _, _, err := src.Index.Mailboxes(ctx)
+	boxes, err := src.Index.Mailboxes(ctx)
 	if err != nil {
 		return nil, err
 	}

@@ -93,7 +93,7 @@ func emailGet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (any, error
 	if err != nil {
 		return nil, err
 	}
-	boxes, _, _, err := src.Index.Mailboxes(ctx)
+	boxes, err := src.Index.Mailboxes(ctx)
 	if err != nil {
 		return nil, err
 	}

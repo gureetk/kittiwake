@@ -150,19 +150,18 @@ var errParentLater = &setError{Type: "parentLater"}
 // mailboxes is the folders as one Mailbox/set sees them, kept up to date
 // as it changes them.
 type mailboxes struct {
-	ctx    context.Context
-	src    *Source
-	list   []store.Mailbox
-	counts map[string]store.Counts
-	delim  string
+	ctx   context.Context
+	src   *Source
+	list  []store.Mailbox
+	delim string
 }
 
 func (m *mailboxes) load() error {
-	list, counts, _, err := m.src.Index.Mailboxes(m.ctx)
+	list, err := m.src.Index.Mailboxes(m.ctx)
 	if err != nil {
 		return err
 	}
-	m.list, m.counts = list, counts
+	m.list = list
 	m.delim = "/"
 	for _, b := range list {
 		if b.Delimiter != "" {
@@ -436,12 +435,10 @@ func (m *mailboxes) destroy(c *jmap.Call, id string, removeEmails bool) (string,
 		return "", &setError{Type: "forbidden", Description: "the inbox cannot be destroyed"}, nil
 	case m.children(box.Name):
 		return "", &setError{Type: "mailboxHasChild", Description: "the mailbox holds other mailboxes"}, nil
-	case m.counts[box.ID].Emails > 0 && !removeEmails:
-		return "", &setError{Type: "mailboxHasEmail", Description: "the mailbox holds messages; set onDestroyRemoveEmails to destroy them with it"}, nil
 	}
 	if !removeEmails {
 		// Deleting a folder deletes what is in it, and the index may not
-		// know all that is: so the server is asked.
+		// know all that is: so the server is asked, and not the index.
 		held, err := m.holdsMail(box)
 		switch {
 		case errors.Is(err, imapread.ErrNoFolder):
@@ -451,7 +448,7 @@ func (m *mailboxes) destroy(c *jmap.Call, id string, removeEmails bool) (string,
 			return "", nil, err
 		case held:
 			m.stale(box.Name)
-			return "", &setError{Type: "mailboxHasEmail", Description: "the mailbox holds messages on the mail server that are not listed here yet; set onDestroyRemoveEmails to destroy them with it"}, nil
+			return "", &setError{Type: "mailboxHasEmail", Description: "the mailbox holds messages; set onDestroyRemoveEmails to destroy them with it"}, nil
 		}
 	}
 	err := m.src.Writer.DeleteFolder(m.ctx, box.Name)

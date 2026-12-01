@@ -72,7 +72,7 @@ func openBlob(ctx context.Context, src *Source, blob string) (io.ReadCloser, err
 		return nil, errNoBlob
 	}
 	e := emails[0]
-	boxes, _, _, err := src.Index.Mailboxes(ctx)
+	boxes, err := src.Index.Mailboxes(ctx)
 	if err != nil {
 		return nil, err
 	}

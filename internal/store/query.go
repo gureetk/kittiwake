@@ -129,9 +129,12 @@ func (a *Account) Query(ctx context.Context, q Query) ([]string, string, error) 
 		if err := rows.Err(); err != nil {
 			return err
 		}
+		// One lookup for each type: the latest of one type is the end of
+		// an index, the latest of two is a walk through both.
 		var latest int64
 		if err := tx.QueryRowContext(ctx,
-			"SELECT coalesce(max(changed), 0) FROM changes WHERE account = ? AND type IN (?, ?)",
+			`SELECT max((SELECT coalesce(max(changed), 0) FROM changes WHERE account = ?1 AND type = ?2),
+			            (SELECT coalesce(max(changed), 0) FROM changes WHERE account = ?1 AND type = ?3))`,
 			a.key, TypeEmail, TypeThread).Scan(&latest); err != nil {
 			return err
 		}

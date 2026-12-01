@@ -35,7 +35,7 @@ func mailboxGet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (any, err
 	if args.IDs != nil && len(*args.IDs) > limits.MaxObjectsInGet {
 		return nil, tooLarge
 	}
-	boxes, counts, state, err := src.Index.Mailboxes(ctx)
+	boxes, counts, state, err := src.Index.MailboxCounts(ctx)
 	if err != nil {
 		return nil, err
 	}

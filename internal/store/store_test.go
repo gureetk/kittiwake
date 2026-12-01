@@ -297,7 +297,7 @@ func TestConcurrentUse(t *testing.T) {
 					_, _, err = a.Emails(ctx, ids)
 				}
 				if err == nil {
-					_, _, _, err = a.Mailboxes(ctx)
+					_, _, _, err = a.MailboxCounts(ctx)
 				}
 			}
 			done <- err

@@ -161,7 +161,7 @@ func queryMailboxes(ctx context.Context, src *Source, args mailboxQueryArgs) ([]
 		return a["id"].(string) < b["id"].(string)
 	}
 
-	boxes, counts, state, err := src.Index.Mailboxes(ctx)
+	boxes, counts, state, err := src.Index.MailboxCounts(ctx)
 	if err != nil {
 		return nil, "", err
 	}

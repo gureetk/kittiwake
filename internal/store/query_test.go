@@ -139,3 +139,31 @@ func TestQueryValuesAreParameters(t *testing.T) {
 		t.Fatal("the index was damaged")
 	}
 }
+
+// The state of a query moves with messages and with threads, whichever
+// changed last.
+func TestQueryStateFollowsMessagesAndThreads(t *testing.T) {
+	_, a := open(t)
+	ctx := context.Background()
+	queryState := func() string {
+		t.Helper()
+		_, state, err := a.Query(ctx, Query{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return state
+	}
+	apply(t, a, &Batch{
+		Folders: inbox(),
+		Syncs:   []FolderSync{{Name: "INBOX", UIDValidity: 1, SyncedUID: 1, Added: []NewEmail{newEmail(1, "<a@x>")}}},
+	})
+	// A new message's thread is recorded after the message.
+	if got, email, thread := queryState(), state(t, a, TypeEmail), state(t, a, TypeThread); got != thread || got == email {
+		t.Errorf("after a message arrived: query state %s, messages %s, threads %s", got, email, thread)
+	}
+	// A change of flags is a change to the message alone.
+	record(t, a, &Written{Flags: []WrittenFlags{{ID: byUID(t, a, "INBOX")[1].ID, Flags: FlagSeen}}})
+	if got, email, thread := queryState(), state(t, a, TypeEmail), state(t, a, TypeThread); got != email || got == thread {
+		t.Errorf("after a message was read: query state %s, messages %s, threads %s", got, email, thread)
+	}
+}

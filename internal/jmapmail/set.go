@@ -109,7 +109,7 @@ func emailSet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (any, error
 	if args.IfInState != nil && *args.IfInState != oldState {
 		return nil, &jmap.MethodError{Type: "stateMismatch"}
 	}
-	boxes, _, _, err := src.Index.Mailboxes(ctx)
+	boxes, err := src.Index.Mailboxes(ctx)
 	if err != nil {
 		return nil, err
 	}

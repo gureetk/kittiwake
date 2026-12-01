@@ -250,7 +250,7 @@ func (f *filterer) filter(raw json.RawMessage, depth int) (store.Filter, error) 
 // search asks the server which messages match, in one folder or in all,
 // and returns their ids.
 func (f *filterer) search(criteria *imap.SearchCriteria, onlyIn string) (store.IDSet, error) {
-	boxes, _, _, err := f.src.Index.Mailboxes(f.ctx)
+	boxes, err := f.src.Index.Mailboxes(f.ctx)
 	if err != nil {
 		return nil, err
 	}

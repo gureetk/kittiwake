@@ -40,7 +40,7 @@ func apply(t *testing.T, a *Account, b *Batch) {
 // mailboxIDs returns the mailbox id for each folder name.
 func mailboxIDs(t *testing.T, a *Account) map[string]string {
 	t.Helper()
-	list, _, _, err := a.Mailboxes(context.Background())
+	list, err := a.Mailboxes(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +101,7 @@ func TestFolders(t *testing.T) {
 	start := state(t, a, TypeMailbox)
 	apply(t, a, &Batch{Folders: inbox()})
 
-	list, _, _, err := a.Mailboxes(context.Background())
+	list, err := a.Mailboxes(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,7 +223,7 @@ func TestCounts(t *testing.T) {
 		},
 	})
 	ids := mailboxIDs(t, a)
-	_, counts, _, err := a.Mailboxes(context.Background())
+	_, counts, _, err := a.MailboxCounts(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}

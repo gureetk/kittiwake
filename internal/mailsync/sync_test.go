@@ -97,7 +97,7 @@ func (f *fixture) folder(name string) map[uint32]store.Indexed {
 
 func (f *fixture) mailboxes() map[string]store.Mailbox {
 	f.t.Helper()
-	list, _, _, err := f.idx.Mailboxes(context.Background())
+	list, err := f.idx.Mailboxes(context.Background())
 	if err != nil {
 		f.t.Fatal(err)
 	}
