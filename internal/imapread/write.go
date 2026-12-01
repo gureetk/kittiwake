@@ -57,6 +57,9 @@ func (r *Refusal) Unwrap() error { return r.err }
 // ErrNoFolder, and any other NO or BAD becomes a *Refusal.
 func (w *Writer) change(ctx context.Context, fn func(*conn) error) error {
 	return w.r.once(ctx, func(c *conn) error {
+		// A change can alter the folder the connection has open, or close
+		// it, so what is remembered about it is no longer sure.
+		c.forget()
 		err := fn(c)
 		var answer *imapconn.ServerError
 		switch {
@@ -71,7 +74,11 @@ func (w *Writer) change(ctx context.Context, fn func(*conn) error) error {
 
 // selectFolder opens a folder for changes. If validity is not zero and the
 // folder's UIDVALIDITY differs from it, it returns ErrRenumbered.
+//
+// The connection remembers nothing about the folder: only a folder opened
+// read-only is read from without opening it again.
 func (c *conn) selectFolder(name string, validity uint32) (*imap.SelectData, error) {
+	c.forget()
 	var data *imap.SelectData
 	err := c.Do("opening a folder for changes", func() (err error) {
 		data, err = c.Client.Select(name, nil).Wait()
