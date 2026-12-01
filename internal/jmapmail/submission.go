@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gureetk/kittiwake/internal/imapread"
 	"github.com/gureetk/kittiwake/internal/jmap"
 	"github.com/gureetk/kittiwake/internal/smtpsend"
 	"github.com/gureetk/kittiwake/internal/store"
@@ -360,6 +361,21 @@ func emailSubmissionSet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (
 		return nil, &jmap.MethodError{Type: "stateMismatch"}
 	}
 
+	// Once a message is handed to the mail server it has gone, and what
+	// follows from that must follow whatever becomes of the client's
+	// connection: the record of it, and what the client asked to be done
+	// with the message. A phone that lost its connection at the wrong
+	// moment would otherwise find its draft where it left it, and send it
+	// again.
+	ctx = context.WithoutCancel(ctx)
+
+	// Read before anything is sent. Nothing after a message has gone may
+	// fail the call: a client told that the call failed sends again.
+	all, err := src.Index.Submissions(ctx)
+	if err != nil {
+		return nil, err
+	}
+
 	// succeeded maps each submission that was created, updated or
 	// destroyed, by the key onSuccessUpdateEmail and onSuccessDestroyEmail
 	// use for it, to its message.
@@ -367,25 +383,28 @@ func emailSubmissionSet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (
 
 	created := map[string]any{}
 	notCreated := map[string]*setError{}
+	sent := false // a message has gone out in this call
 	for _, cid := range slices.Sorted(maps.Keys(args.Create)) {
 		sub, serr, err := createSubmission(ctx, c, src, limits, args.Create[cid])
-		if err != nil {
+		if err != nil && !sent {
 			return nil, fromServer(err)
+		}
+		if err != nil {
+			src.log().Warn("a message could not be sent", "error", err)
+			serr = &setError{Type: "forbiddenToSend", Description: "the mail server could not be reached; try again later"}
 		}
 		if serr != nil {
 			notCreated[cid] = serr
 			continue
 		}
+		sent = true
+		all = append(all, *sub)
 		obj := submissionObject(*sub)
 		created[cid] = pick(obj, append([]string{"undoStatus"}, submissionServerSet...))
 		c.Created(cid, sub.ID)
 		succeeded["#"+cid] = sub.Email
 	}
 
-	all, err := src.Index.Submissions(ctx)
-	if err != nil {
-		return nil, err
-	}
 	find := func(raw string) (store.Submission, bool) {
 		id, ok := c.ResolveID(raw)
 		if !ok {
@@ -422,11 +441,17 @@ func emailSubmissionSet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (
 			notDestroyed[raw] = errNotFound
 			continue
 		}
-		if err := src.Index.RemoveSubmission(ctx, sub.ID); errors.Is(err, store.ErrNoSubmission) {
+		err := src.Index.RemoveSubmission(ctx, sub.ID)
+		switch {
+		case errors.Is(err, store.ErrNoSubmission):
 			notDestroyed[raw] = errNotFound
 			continue
-		} else if err != nil {
+		case err != nil && !sent:
 			return nil, err
+		case err != nil:
+			src.log().Warn("a submission could not be forgotten", "submission", sub.ID, "error", err)
+			notDestroyed[raw] = &setError{Type: "serverFail", Description: "the submission could not be removed"}
+			continue
 		}
 		destroyed = append(destroyed, sub.ID)
 		succeeded[raw] = sub.Email
@@ -434,7 +459,13 @@ func emailSubmissionSet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (
 
 	newState, err := src.Index.State(ctx, store.TypeEmailSubmission)
 	if err != nil {
-		return nil, err
+		if !sent {
+			return nil, err
+		}
+		// The client asks for changes since the old state and finds what
+		// this call made.
+		src.log().Warn("the state after sending could not be read", "error", err)
+		newState = oldState
 	}
 
 	// What is to happen to the messages of the submissions that succeeded
@@ -575,7 +606,10 @@ func createSubmission(ctx context.Context, c *jmap.Call, src *Source, limits jma
 	}
 
 	r, err := openBlob(ctx, src, messageBlob(email.ID))
-	if errors.Is(err, errNoBlob) {
+	if gone(err) {
+		if src.Stale != nil {
+			src.Stale()
+		}
 		return nil, invalidProperty("emailId", "the message is no longer on the mail server"), nil
 	}
 	if err != nil {
@@ -596,7 +630,9 @@ func createSubmission(ctx context.Context, c *jmap.Call, src *Source, limits jma
 		return nil, serr, nil
 	}
 
-	sent, err := src.Sender.Send(ctx, env, withoutField(data, "Bcc"))
+	// The copy in the mailbox keeps who was sent a blind copy; what goes
+	// out does not say.
+	sent, err := src.Sender.Send(ctx, env, withoutFields(data, "Bcc", "Resent-Bcc"))
 	if err != nil {
 		serr, err := sendError(src, err, maxSize)
 		return nil, serr, err
@@ -609,14 +645,27 @@ func createSubmission(ctx context.Context, c *jmap.Call, src *Source, limits jma
 	for _, to := range env.To {
 		sub.Delivery[to] = store.Delivery{SMTPReply: sent.Reply, Delivered: "queued", Displayed: "unknown"}
 	}
+	// From here on the message has gone, and nothing may report otherwise:
+	// a client told that sending failed sends again. If the record cannot
+	// be kept, the submission is still reported, under the id it would
+	// have had.
 	id, err := src.Index.AddSubmission(ctx, sub)
 	if err != nil {
-		src.log().Error("a message was sent, but the index could not record it", "error", err)
-		return nil, nil, err
+		id, err = src.Index.AddSubmission(ctx, sub)
 	}
 	sub.ID = id
+	if err != nil {
+		src.log().Error("a message was sent, but the index could not record it", "submission", id, "error", err)
+	}
 	src.log().Info("message sent", "submission", id, "recipients", len(env.To))
 	return &sub, nil, nil
+}
+
+// gone reports whether err says that a message, or the folder it was in,
+// is no longer on the mail server as the index has it.
+func gone(err error) bool {
+	return errors.Is(err, errNoBlob) || errors.Is(err, errGone) || errors.Is(err, imapread.ErrNoMessage) ||
+		errors.Is(err, imapread.ErrNoFolder) || errors.Is(err, imapread.ErrRenumbered)
 }
 
 // envelope works out who a message is from and to, as SMTP carries it:
@@ -770,39 +819,58 @@ func sendError(src *Source, err error, maxSize int64) (*setError, error) {
 	return &setError{Type: "forbiddenToSend", Description: "the mail server could not be reached; try again later"}, nil
 }
 
-// withoutField returns msg with every header field of the given name taken
-// out, folded lines included, and everything else as it was.
-func withoutField(msg []byte, name string) []byte {
-	var out bytes.Buffer
-	out.Grow(len(msg))
-	rest := msg
-	dropping := false
-	for len(rest) > 0 {
-		end := bytes.IndexByte(rest, '\n')
-		var line []byte
-		if end < 0 {
-			line, rest = rest, nil
-		} else {
-			line, rest = rest[:end+1], rest[end+1:]
+// withoutFields returns msg with every header field of the given names
+// taken out, folded lines included, and everything else as it was. A
+// message that has none of them is returned as it is, without a copy.
+func withoutFields(msg []byte, names ...string) []byte {
+	named := func(line []byte) bool {
+		colon := bytes.IndexByte(line, ':')
+		if colon <= 0 {
+			return false
 		}
+		field := strings.TrimRight(string(line[:colon]), " \t")
+		return slices.ContainsFunc(names, func(n string) bool { return strings.EqualFold(n, field) })
+	}
+
+	// Each line of the header, up to and including the empty one.
+	header := msg
+	found := false
+	for rest := msg; len(rest) > 0; {
+		line := rest
+		if end := bytes.IndexByte(rest, '\n'); end >= 0 {
+			line = rest[:end+1]
+		}
+		rest = rest[len(line):]
 		trimmed := bytes.TrimRight(line, "\r\n")
 		if len(trimmed) == 0 {
-			// The end of the header: the body goes as it is.
-			out.Write(line)
-			out.Write(rest)
-			return out.Bytes()
+			header = msg[:len(msg)-len(rest)]
+			break
 		}
-		if trimmed[0] == ' ' || trimmed[0] == '\t' {
+		found = found || named(trimmed)
+	}
+	if !found {
+		return msg
+	}
+
+	out := make([]byte, 0, len(msg))
+	dropping := false
+	for rest := header; len(rest) > 0; {
+		line := rest
+		if end := bytes.IndexByte(rest, '\n'); end >= 0 {
+			line = rest[:end+1]
+		}
+		rest = rest[len(line):]
+		trimmed := bytes.TrimRight(line, "\r\n")
+		if len(trimmed) > 0 && (trimmed[0] == ' ' || trimmed[0] == '\t') {
+			// A folded line goes the way of the field it belongs to.
 			if !dropping {
-				out.Write(line)
+				out = append(out, line...)
 			}
 			continue
 		}
-		colon := bytes.IndexByte(trimmed, ':')
-		dropping = colon > 0 && strings.EqualFold(strings.TrimRight(string(trimmed[:colon]), " \t"), name)
-		if !dropping {
-			out.Write(line)
+		if dropping = named(trimmed); !dropping {
+			out = append(out, line...)
 		}
 	}
-	return out.Bytes()
+	return append(out, msg[len(header):]...)
 }

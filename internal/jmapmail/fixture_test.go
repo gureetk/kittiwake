@@ -128,6 +128,7 @@ type fixture struct {
 	reader   *imapread.Reader
 	smtp     *smtptest.Server
 	src      *Source
+	index    string // the index file
 
 	changedMu sync.Mutex
 	changed   []string // folders Email/set asked to have synced
@@ -192,7 +193,8 @@ func newFixtureWith(t *testing.T, opts fixtureOptions) *fixture {
 	f.uids["reply"] = f.imap.DeliverAt("Sent", replyMsg, day.Add(2*time.Hour))
 	f.imap.SetFlags("INBOX", f.uids["plain"], imap.FlagSeen, "$Work")
 
-	st, err := store.Open(filepath.Join(t.TempDir(), "index.db"), store.NewKey())
+	f.index = filepath.Join(t.TempDir(), "index.db")
+	st, err := store.Open(f.index, store.NewKey())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -369,6 +371,17 @@ func (f *fixture) download(account, blob, name, typ string) (int, http.Header, [
 	defer res.Body.Close()
 	data, _ := io.ReadAll(res.Body)
 	return res.StatusCode, res.Header, data
+}
+
+// waitFor waits until cond holds, and fails the test if it never does.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if cond() {
+			return
+		}
+	}
+	t.Fatalf("timed out waiting for %s", what)
 }
 
 func asJSON(v any) string {

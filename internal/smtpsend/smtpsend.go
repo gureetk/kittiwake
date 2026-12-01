@@ -317,12 +317,48 @@ func (s *Sender) Send(ctx context.Context, env Envelope, msg []byte) (*Sent, err
 	s.refusals = 0
 	s.mu.Unlock()
 
-	sent, err := c.transaction(env, msg, utf8Needed)
+	sent, err := c.transaction(env, canonical(msg), utf8Needed)
 	if err != nil {
 		return nil, err
 	}
 	c.quit()
 	return sent, nil
+}
+
+// canonical returns msg with every line ending as CRLF: a carriage return
+// or a line feed on its own becomes the pair. A message that needs no
+// change, which is the usual case, is returned as it is, without a copy.
+//
+// SMTP forbids a client to send either on its own (RFC 5321, 2.3.8), and
+// with reason: servers have differed on whether one ends a line, and so
+// on where a message ends, which lets a message carry a second one past
+// the server it was handed to. A message being forwarded goes out as it
+// came in, so what is in it is not the sender's to vouch for.
+func canonical(msg []byte) []byte {
+	lone := 0
+	for i, c := range msg {
+		switch {
+		case c == '\r' && (i+1 == len(msg) || msg[i+1] != '\n'):
+			lone++
+		case c == '\n' && (i == 0 || msg[i-1] != '\r'):
+			lone++
+		}
+	}
+	if lone == 0 {
+		return msg
+	}
+	out := make([]byte, 0, len(msg)+lone)
+	for i, c := range msg {
+		switch {
+		case c == '\r' && (i+1 == len(msg) || msg[i+1] != '\n'):
+			out = append(out, '\r', '\n')
+		case c == '\n' && (i == 0 || msg[i-1] != '\r'):
+			out = append(out, '\r', '\n')
+		default:
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 // refusal notes a refused login and works out how long to wait before the
@@ -632,8 +668,8 @@ func (c *conn) transaction(env Envelope, msg []byte, utf8Needed bool) (*Sent, er
 	if _, _, err := c.cmd(StepData, 354, "DATA"); err != nil {
 		return nil, err
 	}
-	// The dot writer doubles leading dots, turns bare line feeds into CRLF
-	// and ends the message with a line of its own.
+	// The dot writer doubles leading dots and ends the message with a line
+	// of its own. Line endings are CRLF already; see canonical.
 	w := c.client.Text.DotWriter()
 	for rest := msg; len(rest) > 0; {
 		n := min(len(rest), chunk)

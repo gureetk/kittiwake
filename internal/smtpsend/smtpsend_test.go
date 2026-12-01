@@ -324,6 +324,50 @@ func TestDotsAndLineEndings(t *testing.T) {
 	}
 }
 
+// SMTP forbids a carriage return or a line feed on its own, and a server
+// that took one for the end of a line could be told that a message ends
+// where it does not. Each goes out as a full line ending, so that a dot
+// after one is a dot at the start of a line, and is sent as such.
+func TestNoLoneCarriageReturnIsSent(t *testing.T) {
+	srv := newServer(t, smtptest.Options{})
+	s := newSender(t, srv, senderOpts{})
+	msg := []byte("Subject: forwarded\r\n\r\nfirst\r.\rMAIL FROM:<someone@example.org>\r\nsecond\n.\nthird\r")
+	if _, err := s.Send(context.Background(), Envelope{From: user, To: []string{"friend@example.net"}}, msg); err != nil {
+		t.Fatal(err)
+	}
+	msgs := srv.Messages()
+	if len(msgs) != 1 {
+		t.Fatalf("the server took %d messages, want 1", len(msgs))
+	}
+	// The test server gives each line as ending in a line feed.
+	want := "Subject: forwarded\n\nfirst\n.\nMAIL FROM:<someone@example.org>\nsecond\n.\nthird\n"
+	if got := string(msgs[0].Data); got != want {
+		t.Errorf("received %q,\n    want %q", got, want)
+	}
+}
+
+func TestCanonical(t *testing.T) {
+	clean := []byte("a\r\nb\r\n")
+	if got := canonical(clean); &got[0] != &clean[0] {
+		t.Error("a message with nothing to change was copied")
+	}
+	for in, want := range map[string]string{
+		"":           "",
+		"\r":         "\r\n",
+		"\n":         "\r\n",
+		"a\rb":       "a\r\nb",
+		"a\nb":       "a\r\nb",
+		"a\r\r\nb":   "a\r\n\r\nb",
+		"a\n\rb\r\n": "a\r\n\r\nb\r\n",
+		"a\r\n\nb\r": "a\r\n\r\nb\r\n",
+		"\r\n.\r\n":  "\r\n.\r\n",
+	} {
+		if got := string(canonical([]byte(in))); got != want {
+			t.Errorf("%q became %q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestExtensionsUsedWhenNeeded(t *testing.T) {
 	srv := newServer(t, smtptest.Options{EightBitMIME: true, SMTPUTF8: true})
 	s := newSender(t, srv, senderOpts{})

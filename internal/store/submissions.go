@@ -48,6 +48,9 @@ type submissionData struct {
 
 // AddSubmission keeps a record of a message sent and returns its id.
 // Submissions older than SubmissionLife are forgotten at the same time.
+//
+// The id is returned even when the record could not be kept. The message
+// has gone by then, and its sender still has to be able to name it.
 func (a *Account) AddSubmission(ctx context.Context, sub Submission) (string, error) {
 	sub.ID = newID('s')
 	if sub.SendAt.IsZero() {
@@ -55,7 +58,7 @@ func (a *Account) AddSubmission(ctx context.Context, sub Submission) (string, er
 	}
 	plain, err := json.Marshal(submissionData{MailFrom: sub.MailFrom, RcptTo: sub.RcptTo, Delivery: sub.Delivery})
 	if err != nil {
-		return "", err
+		return sub.ID, err
 	}
 	err = a.logged(ctx, func(t *txn) error {
 		if err := a.pruneSubmissions(t, time.Now().Add(-SubmissionLife)); err != nil {
@@ -70,10 +73,7 @@ func (a *Account) AddSubmission(ctx context.Context, sub Submission) (string, er
 		}
 		return t.record(TypeEmailSubmission, sub.ID, created)
 	})
-	if err != nil {
-		return "", err
-	}
-	return sub.ID, nil
+	return sub.ID, err
 }
 
 // pruneSubmissions forgets submissions sent before cut.
