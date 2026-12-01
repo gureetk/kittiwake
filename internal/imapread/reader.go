@@ -99,10 +99,70 @@ type logins struct {
 }
 
 // conn is one connection and what is known about it.
+//
+// A connection is used by one goroutine at a time: get hands it out and
+// put takes it back, and a section being read through Open holds it until
+// the reader is closed. What is known about it therefore needs no lock.
 type conn struct {
 	*imapconn.Conn
 	caps     imap.CapSet
 	lastUsed time.Time
+
+	// examined is the folder this connection has open read-only, by an
+	// EXAMINE sent from here, or the zero value if that is not known for
+	// sure. See holds.
+	examined examined
+}
+
+// examined is what the server said when a folder was opened read-only.
+type examined struct {
+	name     string
+	validity uint32
+	uidNext  uint32
+}
+
+// holds reports whether a read of content that cannot change, such as a
+// message's structure or a section of it, may skip opening the folder
+// again: the connection has the folder open read-only under the
+// UIDVALIDITY the caller expects, and the message's UID is below the
+// UIDNEXT the server gave when it was opened. Such a message was in the
+// session's view from the start, or is gone. A message delivered since
+// may not be in the view yet, as some servers bring a session up to date
+// only at the end of a command, and opening the folder again shows it.
+//
+// The answer about a message that exists is the same however old the view
+// is. An answer that the message is not there, or a refusal, has to be
+// checked on a folder opened afresh.
+//
+// A server that gave no UIDNEXT left uidNext at zero, which no UID is
+// below.
+func (c *conn) holds(name string, validity, uid uint32) bool {
+	e := c.examined
+	return validity != 0 && e.name == name && e.validity == validity && uid < e.uidNext
+}
+
+// forget drops what is known about the folder the connection has open.
+// A forgotten folder costs one EXAMINE; a wrongly remembered one, a wrong
+// answer.
+func (c *conn) forget() { c.examined = examined{} }
+
+// Do is imapconn.Conn.Do. An exchange that fails leaves it unsure what
+// the session has open, so the folder is forgotten.
+func (c *conn) Do(action string, fn func() error) error {
+	err := c.Conn.Do(action, fn)
+	if err != nil {
+		c.forget()
+	}
+	return err
+}
+
+// DoMoving is imapconn.Conn.DoMoving, and forgets as Do does.
+func (c *conn) DoMoving(action string, fn func(more func(time.Duration)) error) error {
+	err := c.Conn.DoMoving(action, fn)
+	if err != nil {
+		c.forget()
+	}
+	return err
 }
 
 // New checks opts and returns a Reader. Nothing connects until it is used.

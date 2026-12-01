@@ -34,32 +34,60 @@ type Section struct {
 //
 // A transfer that stalls is cut off after the command time limit, counted
 // from the last data received.
+//
+// A section never changes, so the folder is not opened again where the
+// connection already has it open (see conn.holds).
 func (r *Reader) Open(ctx context.Context, name string, validity, uid uint32, s Section) (io.ReadCloser, error) {
-	var c *conn
-	for attempt := 0; ; attempt++ {
-		got, reused, err := r.get(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if _, err := got.examine(name, validity); err != nil {
-			broken := got.Closed()
-			r.put(got, broken)
-			// A kept connection the server has dropped gets one more go
-			// on a new one, as in with.
-			if broken && reused && attempt == 0 && ctx.Err() == nil {
-				continue
-			}
-			return nil, err
-		}
-		c = got
-		break
-	}
-
 	item := &imap.FetchItemBodySection{Specifier: s.Specifier, Part: s.Part, Peek: true}
 	if s.Length > 0 {
 		item.Partial = &imap.SectionPartial{Offset: s.Offset, Size: s.Length}
 	}
-	sr := &sectionReader{r: r, c: c}
+	for attempt := 0; ; attempt++ {
+		c, kept, err := r.get(ctx)
+		if err != nil {
+			return nil, err
+		}
+		sr, err := r.openOn(c, name, validity, uid, item)
+		if err == nil {
+			return sr, nil
+		}
+		broken := c.Closed()
+		r.put(c, broken)
+		// A kept connection the server has dropped gets one more go on a
+		// new one, as in with.
+		if broken && kept && attempt == 0 && ctx.Err() == nil {
+			continue
+		}
+		return nil, err
+	}
+}
+
+// openOn starts reading a section on c, opening the folder first unless c
+// holds it already. On success the returned reader holds c; otherwise c is
+// the caller's to hand back.
+func (r *Reader) openOn(c *conn, name string, validity, uid uint32, item *imap.FetchItemBodySection) (*sectionReader, error) {
+	reused := c.holds(name, validity, uid)
+	if !reused {
+		if _, err := c.examine(name, validity); err != nil {
+			return nil, err
+		}
+	}
+	// As for Structure; see recheck.
+	sr, refused, err := r.fetchSection(c, uid, item)
+	if reused && (refused || errors.Is(err, ErrNoMessage)) {
+		if _, err := c.examine(name, validity); err != nil {
+			return nil, err
+		}
+		sr, _, err = r.fetchSection(c, uid, item)
+	}
+	return sr, err
+}
+
+// fetchSection asks for a section in the folder that is open, and returns
+// a reader once its content starts to arrive. refused reports that the
+// server answered the fetch with NO or BAD.
+func (r *Reader) fetchSection(c *conn, uid uint32, item *imap.FetchItemBodySection) (sr *sectionReader, refused bool, err error) {
+	sr = &sectionReader{r: r, c: c}
 	sr.watchdog = time.AfterFunc(r.commandTimeout, c.Cut)
 	sr.cmd = c.Client.Fetch(imap.UIDSetNum(imap.UID(uid)), &imap.FetchOptions{UID: true, BodySection: []*imap.FetchItemBodySection{item}})
 
@@ -86,24 +114,37 @@ func (r *Reader) Open(ctx context.Context, name string, validity, uid uint32, s 
 				}
 				if other {
 					if _, err := io.Copy(io.Discard, it.Literal); err != nil {
-						sr.fail()
-						return nil, errContent
+						sr.watchdog.Stop()
+						c.Cut()
+						sr.cmd.Close()
+						return nil, false, errContent
 					}
 					continue
 				}
 				sr.body = it.Literal
 				sr.watchdog.Reset(r.commandTimeout)
-				return sr, nil
+				return sr, false, nil
 			}
 		}
 	}
-	err := sr.cmd.Close()
+	err = sr.cmd.Close()
 	sr.watchdog.Stop()
-	r.put(c, c.Closed())
 	if err != nil {
-		return nil, errContent
+		c.forget()
+		var answer *imap.Error
+		refused = errors.As(err, &answer) && (answer.Type == imap.StatusResponseTypeNo || answer.Type == imap.StatusResponseTypeBad)
+		if !refused {
+			// Anything but an answer from the server leaves the connection
+			// in no state to go on with, and it is ended here, as
+			// imapconn.Conn.Do ends one. The library may report the failure
+			// a moment before it reports the connection closed, and Open
+			// goes by the connection being closed when it decides to ask
+			// again on a new one.
+			c.Cut()
+		}
+		return nil, refused, errContent
 	}
-	return nil, ErrNoMessage
+	return nil, false, ErrNoMessage
 }
 
 // sectionReader hands out a section as it arrives.

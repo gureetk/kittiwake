@@ -174,7 +174,12 @@ type Contents struct {
 
 // examine opens a folder read-only. If validity is not zero and the
 // folder's UIDVALIDITY differs from it, examine returns ErrRenumbered.
+//
+// The connection remembers the folder it opened, for holds. Whatever it
+// had open before is forgotten first: once EXAMINE is sent, the server
+// has closed it, even if it then refuses to open the new one.
 func (c *conn) examine(name string, validity uint32) (*imap.SelectData, error) {
+	c.forget()
 	var data *imap.SelectData
 	err := c.Do("opening a folder", func() (err error) {
 		data, err = c.Client.Select(name, &imap.SelectOptions{ReadOnly: true}).Wait()
@@ -189,6 +194,7 @@ func (c *conn) examine(name string, validity uint32) (*imap.SelectData, error) {
 	if validity != 0 && data.UIDValidity != validity {
 		return nil, ErrRenumbered
 	}
+	c.examined = examined{name: name, validity: data.UIDValidity, uidNext: uint32(data.UIDNext)}
 	return data, nil
 }
 
@@ -334,27 +340,63 @@ func readHeader(msg *imapclient.FetchMessageData) (Header, error) {
 
 // Structure returns a message's MIME structure as the server describes it.
 // It returns nil for a message that is gone.
+//
+// A structure never changes, so the folder is not opened again where the
+// connection already has it open (see conn.holds).
 func (r *Reader) Structure(ctx context.Context, name string, validity, uid uint32) (imap.BodyStructure, error) {
 	var out imap.BodyStructure
 	err := r.with(ctx, func(c *conn) error {
-		if _, err := c.examine(name, validity); err != nil {
-			return err
-		}
-		set := imap.UIDSetNum(imap.UID(uid))
-		return c.contentDo("reading a message's structure", func() error {
-			msgs, err := c.Client.Fetch(set, &imap.FetchOptions{UID: true, BodyStructure: &imap.FetchItemBodyStructure{Extended: true}}).Collect()
-			if err != nil {
+		reused := c.holds(name, validity, uid)
+		if !reused {
+			if _, err := c.examine(name, validity); err != nil {
 				return err
 			}
-			for _, m := range msgs {
-				if uint32(m.UID) == uid {
-					out = m.BodyStructure
-				}
+		}
+		var err error
+		out, err = c.structure(uid)
+		if reused && recheck(out == nil, err) {
+			if _, err := c.examine(name, validity); err != nil {
+				return err
 			}
-			return nil
-		})
+			out, err = c.structure(uid)
+		}
+		return err
 	})
 	return out, err
+}
+
+// structure fetches a message's structure in the folder that is open, or
+// nil if the server sends none.
+func (c *conn) structure(uid uint32) (imap.BodyStructure, error) {
+	var out imap.BodyStructure
+	set := imap.UIDSetNum(imap.UID(uid))
+	err := c.contentDo("reading a message's structure", func() error {
+		msgs, err := c.Client.Fetch(set, &imap.FetchOptions{UID: true, BodyStructure: &imap.FetchItemBodyStructure{Extended: true}}).Collect()
+		if err != nil {
+			return err
+		}
+		for _, m := range msgs {
+			if uint32(m.UID) == uid {
+				out = m.BodyStructure
+			}
+		}
+		return nil
+	})
+	return out, err
+}
+
+// recheck reports whether a read on a folder that was not opened afresh
+// has to be asked again on one that is: it found nothing, or the server
+// refused it. Only an answer that the message is there is taken from a
+// view that may be old. On a connection that has broken in the meantime,
+// opening the folder fails, and the read is tried on a new connection as
+// any other.
+func recheck(nothing bool, err error) bool {
+	if err == nil {
+		return nothing
+	}
+	var refused *imapconn.ServerError
+	return errors.As(err, &refused) && (refused.Kind == imap.StatusResponseTypeNo || refused.Kind == imap.StatusResponseTypeBad)
 }
 
 // Search returns the UIDs of the messages in a folder that match. If

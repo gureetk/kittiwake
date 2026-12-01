@@ -434,3 +434,35 @@ func TestLogsHoldNoMailContent(t *testing.T) {
 		}
 	}
 }
+
+// Fetching the structure and preview of several messages opens each
+// folder once, and not once for every read: a structure and a section of
+// a message cannot change, and the folder is still open from the read
+// before.
+func TestEmailGetOpensAFolderOnce(t *testing.T) {
+	f := newFixture(t)
+	var ids []string
+	for _, name := range []string{"plain", "alternative", "attachment", "related", "reply"} {
+		ids = append(ids, f.id(name))
+	}
+	before := len(f.imap.Commands())
+	_, out := f.call("Email/get", map[string]any{"ids": ids, "properties": []string{"preview"}})
+	list, _ := out["list"].([]any)
+	if len(list) != len(ids) {
+		t.Fatalf("Email/get found %d of %d: %v", len(list), len(ids), out)
+	}
+	for _, e := range list {
+		if p, _ := e.(map[string]any)["preview"].(string); p == "" {
+			t.Errorf("no preview: %v", e)
+		}
+	}
+	sent := f.imap.Commands()[before:]
+	examines := slices.DeleteFunc(slices.Clone(sent), func(c string) bool { return c != "EXAMINE" })
+	fetches := slices.DeleteFunc(slices.Clone(sent), func(c string) bool { return c != "UID FETCH" })
+	t.Logf("%d commands: %d EXAMINE, %d UID FETCH", len(sent), len(examines), len(fetches))
+	// INBOX and Sent, at most once each, for a structure and a preview of
+	// each of five messages.
+	if len(examines) > 2 || len(fetches) != 2*len(ids) {
+		t.Errorf("sent %v", sent)
+	}
+}
