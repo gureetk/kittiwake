@@ -1,0 +1,57 @@
+# An example systemd unit for Kittiwake. Copy it to /etc/systemd/system/,
+# adjust the paths, and create the user and the configuration first:
+#
+#   useradd --system --home-dir /var/lib/kittiwake --shell /usr/sbin/nologin kittiwake
+#   install -d -m 0750 -o root -g kittiwake /etc/kittiwake
+#
+# Keep the configuration and its secrets in /etc/kittiwake, readable by the
+# kittiwake group (chmod 640), and point index in [jmap] at a file in
+# /var/lib/kittiwake, which systemd creates for the service. Make the index
+# key as root, then give it to the group:
+#
+#   kittiwake -config /etc/kittiwake/kittiwake.toml key generate
+#   chgrp kittiwake /etc/kittiwake/index.key && chmod 640 /etc/kittiwake/index.key
+#
+# Device passwords live in the index, so make them as the service's user:
+#
+#   sudo -u kittiwake kittiwake -config /etc/kittiwake/kittiwake.toml device add personal phone
+
+[Unit]
+Description=Kittiwake, push and JMAP for an IMAP mailbox
+Documentation=https://github.com/gureetk/kittiwake
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/kittiwake -config /etc/kittiwake/kittiwake.toml
+User=kittiwake
+Group=kittiwake
+StateDirectory=kittiwake
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=10s
+
+# Kittiwake needs the network, its configuration and its state directory,
+# and nothing else.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
