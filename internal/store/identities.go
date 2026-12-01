@@ -110,7 +110,7 @@ func (a *Account) sealIdentity(id Identity) ([]byte, error) {
 // AddIdentity keeps a new identity and returns its id.
 func (a *Account) AddIdentity(ctx context.Context, id Identity) (string, error) {
 	id.ID = newID('i')
-	err := a.changeIdentities(ctx, func(t *txn) error {
+	err := a.logged(ctx, func(t *txn) error {
 		var n int
 		if err := t.tx.QueryRowContext(ctx, "SELECT count(*) FROM identities WHERE account = ?", a.key).Scan(&n); err != nil {
 			return err
@@ -142,7 +142,7 @@ func (a *Account) insertIdentity(t *txn, id Identity) error {
 // UpdateIdentity replaces what is kept for an identity, except whether it
 // is configured, which only SyncIdentities changes.
 func (a *Account) UpdateIdentity(ctx context.Context, id Identity) error {
-	return a.changeIdentities(ctx, func(t *txn) error {
+	return a.logged(ctx, func(t *txn) error {
 		sealed, err := a.sealIdentity(id)
 		if err != nil {
 			return err
@@ -162,7 +162,7 @@ func (a *Account) UpdateIdentity(ctx context.Context, id Identity) error {
 
 // RemoveIdentity forgets an identity.
 func (a *Account) RemoveIdentity(ctx context.Context, id string) error {
-	return a.changeIdentities(ctx, func(t *txn) error {
+	return a.logged(ctx, func(t *txn) error {
 		return a.deleteIdentity(t, id)
 	})
 }
@@ -185,7 +185,7 @@ func (a *Account) deleteIdentity(t *txn, id string) error {
 // and none for an address it no longer lists. Identities a client made are
 // left alone. Addresses are compared without regard to case.
 func (a *Account) SyncIdentities(ctx context.Context, addresses []string, name string) error {
-	return a.changeIdentities(ctx, func(t *txn) error {
+	return a.logged(ctx, func(t *txn) error {
 		list, err := a.identitiesIn(ctx, t.tx)
 		if err != nil {
 			return err
@@ -218,9 +218,9 @@ func (a *Account) SyncIdentities(ctx context.Context, addresses []string, name s
 	})
 }
 
-// changeIdentities runs fn as one write that may record changes, and tells
-// those waiting for changes if any were made.
-func (a *Account) changeIdentities(ctx context.Context, fn func(*txn) error) error {
+// logged runs fn as one write that may record changes in the log, and
+// tells those waiting for changes if any were made.
+func (a *Account) logged(ctx context.Context, fn func(*txn) error) error {
 	var moved bool
 	err := a.st.write(ctx, func(tx *sql.Tx) error {
 		t, err := a.begin(ctx, tx)

@@ -10,10 +10,12 @@ package jmapmail
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"slices"
 
 	"github.com/gureetk/kittiwake/internal/imapread"
 	"github.com/gureetk/kittiwake/internal/jmap"
+	"github.com/gureetk/kittiwake/internal/smtpsend"
 	"github.com/gureetk/kittiwake/internal/store"
 )
 
@@ -48,6 +50,20 @@ type Source struct {
 	// configuration gives them. An entry of "*", "@" and a domain allows
 	// every address in that domain.
 	Addresses []string
+
+	// Sender hands messages to the mail provider. Without it the account
+	// cannot send.
+	Sender Sender
+
+	// Logger records messages sent, by id and number of recipients. It may
+	// be nil.
+	Logger *slog.Logger
+}
+
+// Sender hands messages to the mail provider for sending;
+// *smtpsend.Sender is one.
+type Sender interface {
+	Send(ctx context.Context, env smtpsend.Envelope, msg []byte) (*smtpsend.Sent, error)
 }
 
 // Register adds the mail methods and downloads to a server. Each account
@@ -64,6 +80,11 @@ func Register(s *jmap.Server) {
 	s.Register("Identity/get", CapSubmission, func(ctx context.Context, c *jmap.Call) (any, error) { return identityGet(ctx, c, limits) })
 	s.Register("Identity/changes", CapSubmission, changes(store.TypeIdentity, false))
 	s.Register("Identity/set", CapSubmission, func(ctx context.Context, c *jmap.Call) (any, error) { return identitySet(ctx, c, limits) })
+	s.Register("EmailSubmission/get", CapSubmission, func(ctx context.Context, c *jmap.Call) (any, error) { return emailSubmissionGet(ctx, c, limits) })
+	s.Register("EmailSubmission/changes", CapSubmission, changes(store.TypeEmailSubmission, false))
+	s.Register("EmailSubmission/query", CapSubmission, emailSubmissionQuery)
+	s.Register("EmailSubmission/queryChanges", CapSubmission, emailSubmissionQueryChanges)
+	s.Register("EmailSubmission/set", CapSubmission, func(ctx context.Context, c *jmap.Call) (any, error) { return emailSubmissionSet(ctx, c, limits) })
 	s.Register("Mailbox/changes", jmap.CapMail, changes(store.TypeMailbox, true))
 	s.Register("Email/changes", jmap.CapMail, changes(store.TypeEmail, false))
 	s.Register("Thread/changes", jmap.CapMail, changes(store.TypeThread, false))

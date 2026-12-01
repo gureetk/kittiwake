@@ -19,11 +19,16 @@ import (
 // imapSystem names the IMAP flag behind each system keyword.
 var imapSystem = map[string]string{"$seen": `\Seen`, "$flagged": `\Flagged`, "$answered": `\Answered`, "$draft": `\Draft`}
 
-// setError is a JMAP SetError (RFC 8620, section 5.3).
+// setError is a JMAP SetError (RFC 8620, section 5.3), with the extra
+// properties some types carry (RFC 8621, 7.5).
 type setError struct {
 	Type        string   `json:"type"`
 	Description string   `json:"description,omitempty"`
 	Properties  []string `json:"properties,omitempty"`
+
+	MaxSize           int64    `json:"maxSize,omitempty"`
+	MaxRecipients     int      `json:"maxRecipients,omitempty"`
+	InvalidRecipients []string `json:"invalidRecipients,omitempty"`
 }
 
 func invalidProperty(property, format string, args ...any) *setError {

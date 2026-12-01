@@ -21,6 +21,8 @@ import (
 	"github.com/gureetk/kittiwake/internal/imaptest"
 	"github.com/gureetk/kittiwake/internal/jmap"
 	"github.com/gureetk/kittiwake/internal/mailsync"
+	"github.com/gureetk/kittiwake/internal/smtpsend"
+	"github.com/gureetk/kittiwake/internal/smtptest"
 	"github.com/gureetk/kittiwake/internal/store"
 )
 
@@ -124,6 +126,7 @@ type fixture struct {
 	logs     *logBuffer
 	stale    atomic.Int64
 	reader   *imapread.Reader
+	smtp     *smtptest.Server
 
 	changedMu sync.Mutex
 	changed   []string // folders Email/set asked to have synced
@@ -132,6 +135,7 @@ type fixture struct {
 // fixtureOptions changes what newFixture makes.
 type fixtureOptions struct {
 	writable bool        // give the account a writer
+	sending  bool        // and a sender, to an SMTP test server
 	caps     []imap.Cap  // more server capabilities
 	limits   jmap.Limits // the server's, if not the default
 }
@@ -218,6 +222,17 @@ func newFixtureWith(t *testing.T, opts fixtureOptions) *fixture {
 	}
 	src := &Source{Index: f.idx, Reader: reader, Addresses: addresses,
 		Stale: func() { f.stale.Add(1) }}
+	if opts.sending {
+		f.smtp = smtptest.New(t, smtptest.Options{Username: imaptest.Username, Password: imaptest.Password})
+		sender, err := smtpsend.New(smtpsend.Options{
+			Account: "personal", Addr: f.smtp.Addr, TLS: smtpsend.TLSStartTLS, Username: imaptest.Username,
+			Password: func() (string, error) { return imaptest.Password, nil }, TLSConfig: f.smtp.TLSConfig(), Logger: logger,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		src.Sender, src.Logger = sender, logger
+	}
 	if opts.writable {
 		src.Writer = imapread.NewWriter(reader)
 		src.SyncFolders = f.sync.SyncFolders

@@ -26,6 +26,35 @@ type Call struct {
 	// gave the objects (RFC 8620, section 3.3). It is shared by the calls
 	// of one request.
 	created map[string]string
+
+	// followers are the responses of implicit calls, which come after the
+	// call's own.
+	followers []follower
+}
+
+type follower struct {
+	name   string
+	result any
+	err    error
+}
+
+// Implicit returns a call to another method, made on behalf of this one,
+// as EmailSubmission/set makes an implicit Email/set (RFC 8621, 7.5). It
+// has the same call id, user and capabilities, and shares the request's
+// creation ids. Its result goes to Follow.
+func (c *Call) Implicit(name string, args any) (*Call, error) {
+	raw, err := json.Marshal(args)
+	if err != nil {
+		return nil, err
+	}
+	return &Call{Name: name, ID: c.ID, Args: raw, User: c.User, Using: c.Using, created: c.created}, nil
+}
+
+// Follow adds the response of an implicit call: result, or err as an
+// error response. It comes after the call's own response, and only if the
+// call itself succeeds.
+func (c *Call) Follow(name string, result any, err error) {
+	c.followers = append(c.followers, follower{name: name, result: result, err: err})
 }
 
 // Created records the id the server gave an object the call created under
@@ -192,19 +221,43 @@ func (s *Server) dispatch(ctx context.Context, call *Call) (out []*response) {
 	}()
 	result, err := m.fn(ctx, call)
 	if err != nil {
-		// A method error on its own is the client's business. Anything
-		// else, or a method error with a cause behind it, is logged.
-		if me, plain := err.(*MethodError); !plain || me == nil {
-			s.log.Warn("a method failed", "method", call.Name, "error", err)
-		}
-		return []*response{errorResponse(call.ID, ErrorFor(err))}
+		return []*response{s.failed(call.Name, call.ID, err)}
 	}
+	first, ok := s.answer(call.Name, call.ID, result)
+	if !ok {
+		return []*response{first}
+	}
+	out = []*response{first}
+	for _, f := range call.followers {
+		if f.err != nil {
+			out = append(out, s.failed(f.name, call.ID, f.err))
+			continue
+		}
+		r, _ := s.answer(f.name, call.ID, f.result)
+		out = append(out, r)
+	}
+	return out
+}
+
+// failed is the response for a method that failed.
+func (s *Server) failed(name, id string, err error) *response {
+	// A method error on its own is the client's business. Anything else,
+	// or a method error with a cause behind it, is logged.
+	if me, plain := err.(*MethodError); !plain || me == nil {
+		s.log.Warn("a method failed", "method", name, "error", err)
+	}
+	return errorResponse(id, ErrorFor(err))
+}
+
+// answer is the response for a method that succeeded, or serverFail if
+// its answer cannot be written.
+func (s *Server) answer(name, id string, result any) (*response, bool) {
 	args, err := json.Marshal(result)
 	if err != nil {
-		s.log.Error("a method's answer could not be written", "method", call.Name, "error", err)
-		return []*response{errorResponse(call.ID, errServerFail)}
+		s.log.Error("a method's answer could not be written", "method", name, "error", err)
+		return errorResponse(id, errServerFail), false
 	}
-	return []*response{{name: call.Name, id: call.ID, args: args}}
+	return &response{name: name, id: id, args: args}, true
 }
 
 func errorResponse(id string, e *MethodError) *response {

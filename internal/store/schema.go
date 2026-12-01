@@ -159,4 +159,19 @@ CREATE TABLE identities (
     PRIMARY KEY (account, id)
 ) WITHOUT ROWID;
 `,
+
+	// 6: messages handed to the mail server for sending (RFC 8621,
+	// section 7), kept for a week.
+	`
+CREATE TABLE submissions (
+    account  INTEGER NOT NULL REFERENCES accounts(account) ON DELETE CASCADE,
+    id       TEXT NOT NULL,   -- the JMAP id
+    identity TEXT NOT NULL,   -- the identity it was sent as
+    email    TEXT NOT NULL,   -- the message sent
+    thread   TEXT NOT NULL,   -- the message's thread
+    send_at  INTEGER NOT NULL, -- Unix milliseconds
+    data     BLOB NOT NULL,   -- sealed: the envelope and the server's replies
+    PRIMARY KEY (account, id)
+) WITHOUT ROWID;
+`,
 }

@@ -540,3 +540,59 @@ func TestCreationIDs(t *testing.T) {
 		t.Errorf("#k1 from an earlier request resolved to %v", got["#k1"])
 	}
 }
+
+func TestImplicitCalls(t *testing.T) {
+	f := newFixture(t, "https://mail.example.org", func(s *Server) {
+		s.Register("Test/outer", CapCore, func(_ context.Context, call *Call) (any, error) {
+			var args struct {
+				Fail      bool `json:"fail"`
+				InnerFail bool `json:"innerFail"`
+			}
+			if err := call.Decode(&args); err != nil {
+				return nil, err
+			}
+			call.Created("k1", "id-k1")
+			inner, err := call.Implicit("Test/inner", map[string]any{"id": "#k1"})
+			if err != nil {
+				return nil, err
+			}
+			var in struct {
+				ID string `json:"id"`
+			}
+			if err := inner.Decode(&in); err != nil {
+				return nil, err
+			}
+			resolved, _ := inner.ResolveID(in.ID)
+			if args.InnerFail {
+				call.Follow("Test/inner", nil, &MethodError{Type: "invalidArguments"})
+			} else {
+				call.Follow("Test/inner", map[string]any{"resolved": resolved}, nil)
+			}
+			if args.Fail {
+				return nil, &MethodError{Type: "forbidden"}
+			}
+			return map[string]any{"outer": true}, nil
+		})
+	})
+	_, out := f.api(`{"using":["urn:ietf:params:jmap:core"],"methodCalls":[["Test/outer",{},"c1"],["Core/echo",{"a":1},"c2"]]}`)
+	r := responses(t, out)
+	if len(r) != 3 || r[0][0] != "Test/outer" || r[1][0] != "Test/inner" || r[1][2] != "c1" || r[2][0] != "Core/echo" {
+		t.Fatalf("responses %v", r)
+	}
+	if r[1][1].(map[string]any)["resolved"] != "id-k1" {
+		t.Errorf("the implicit call did not share creation ids: %v", r[1][1])
+	}
+
+	_, out = f.api(`{"using":["urn:ietf:params:jmap:core"],"methodCalls":[["Test/outer",{"innerFail":true},"c1"]]}`)
+	r = responses(t, out)
+	if len(r) != 2 || r[1][0] != "error" || r[1][2] != "c1" || r[1][1].(map[string]any)["type"] != "invalidArguments" {
+		t.Errorf("a failed implicit call: %v", r)
+	}
+
+	// A call that fails says so alone.
+	_, out = f.api(`{"using":["urn:ietf:params:jmap:core"],"methodCalls":[["Test/outer",{"fail":true},"c1"]]}`)
+	r = responses(t, out)
+	if len(r) != 1 || r[0][0] != "error" {
+		t.Errorf("a failed call with an implicit one: %v", r)
+	}
+}
