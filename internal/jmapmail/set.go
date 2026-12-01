@@ -54,7 +54,8 @@ type change struct {
 // emailSet is Email/set (RFC 8621, section 4.6). A message's keywords map
 // to IMAP flags and its mailbox to its folder, so an update is a change of
 // flags, a move, or both, and destroying a message deletes it from its
-// folder for good. Creating messages comes with Email/import and drafts.
+// folder for good. A message created is built as MIME from its properties
+// and added to its folder (see create.go).
 func emailSet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (any, error) {
 	var args emailSetArgs
 	if err := c.Decode(&args); err != nil {
@@ -86,9 +87,19 @@ func emailSet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (any, error
 		byID[b.ID] = b
 	}
 
+	created := map[string]any{}
 	notCreated := map[string]*setError{}
 	for _, k := range slices.Sorted(maps.Keys(args.Create)) {
-		notCreated[k] = &setError{Type: "forbidden", Description: "messages are created with Email/import"}
+		obj, serr, err := createEmail(ctx, src, byID, args.Create[k], limits.MaxSizeUpload)
+		if err != nil {
+			return nil, fromServer(err)
+		}
+		if serr != nil {
+			notCreated[k] = serr
+			continue
+		}
+		created[k] = obj
+		c.Created(k, obj["id"].(string))
 	}
 
 	// Look up every message named, by its id or creation id.
@@ -183,7 +194,7 @@ func emailSet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (any, error
 		"accountId":    args.AccountID,
 		"oldState":     oldState,
 		"newState":     newState,
-		"created":      nil,
+		"created":      nullIfEmpty(created),
 		"updated":      nullIfEmpty(updated),
 		"destroyed":    nullIfEmptyList(destroyed),
 		"notCreated":   nullIfEmpty(notCreated),

@@ -67,6 +67,7 @@ func Register(s *jmap.Server) {
 	s.Register("Email/queryChanges", jmap.CapMail, emailQueryChanges)
 	s.Register("Email/set", jmap.CapMail, func(ctx context.Context, c *jmap.Call) (any, error) { return emailSet(ctx, c, limits) })
 	s.Register("Email/import", jmap.CapMail, func(ctx context.Context, c *jmap.Call) (any, error) { return emailImport(ctx, c, limits) })
+	s.Register("Email/copy", jmap.CapMail, emailCopy)
 	s.Handle("POST /jmap/upload/{account}/", upload(limits))
 	s.Handle("GET /jmap/download/{account}/{blob}/{name}", download)
 }

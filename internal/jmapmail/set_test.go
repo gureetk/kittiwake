@@ -246,8 +246,8 @@ func TestEmailSetRefuses(t *testing.T) {
 	}
 	out := f.set(map[string]any{"update": map[string]any{"enothere": map[string]any{"keywords/$seen": true}},
 		"create": map[string]any{"k1": map[string]any{}}})
-	if setErr(out, "notUpdated", "enothere")["type"] != "notFound" || setErr(out, "notCreated", "k1")["type"] != "forbidden" {
-		t.Errorf("an unknown message and a creation: %v", out)
+	if setErr(out, "notUpdated", "enothere")["type"] != "notFound" || setErr(out, "notCreated", "k1")["type"] != "invalidProperties" {
+		t.Errorf("an unknown message and a creation without a mailbox: %v", out)
 	}
 	if f.emailState() != before {
 		t.Error("a refused update changed something")
