@@ -42,6 +42,8 @@ type States struct {
 	// a move does not count; one that another client saves to a folder,
 	// such as a sent message, does.
 	EmailDelivery string
+
+	Identity, EmailSubmission string
 }
 
 // States returns the account's states.
@@ -51,7 +53,8 @@ func (a *Account) States(ctx context.Context) (States, error) {
 		for _, t := range []struct {
 			typ  Type
 			into *string
-		}{{TypeMailbox, &out.Mailbox}, {TypeEmail, &out.Email}, {TypeThread, &out.Thread}} {
+		}{{TypeMailbox, &out.Mailbox}, {TypeEmail, &out.Email}, {TypeThread, &out.Thread},
+			{TypeIdentity, &out.Identity}, {TypeEmailSubmission, &out.EmailSubmission}} {
 			state, err := a.stateIn(ctx, tx, t.typ)
 			if err != nil {
 				return err

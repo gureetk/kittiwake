@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/gureetk/kittiwake/internal/store"
 )
 
 // event is one server-sent event.
@@ -214,6 +216,22 @@ func TestEventSourceResume(t *testing.T) {
 	f.markSeen(1)
 	resumed := f.open("phone", "types=Email&closeafter=no&ping=0", e.id)
 	f.stateEvent(resumed.next(), map[string]string{"Email": f.states().Email})
+
+	// An identity changing is told of to a stream that wants every type.
+	every := f.open("phone", "types=*&closeafter=no&ping=0", "")
+	if _, err := f.idx.AddIdentity(context.Background(), store.Identity{Email: "alias@example.org"}); err != nil {
+		t.Fatal(err)
+	}
+	f.stateEvent(every.next(), map[string]string{"Identity": f.states().Identity})
+	resumed.none()
+
+	// An id made before identities and submissions were told of still
+	// resumes; what it does not hold counts as changed.
+	st := f.states()
+	old := f.acct.ID() + ":" + st.Mailbox + "," + st.Email + "," + st.Thread + "," + st.EmailDelivery
+	f.stateEvent(f.open("phone", "types=*&closeafter=no&ping=0", old).next(),
+		map[string]string{"Identity": st.Identity, "EmailSubmission": st.EmailSubmission})
+	f.open("phone", "types=Email&closeafter=no&ping=0", old).none()
 
 	// An id from elsewhere is ignored.
 	for _, id := range []string{"nonsense", "aother:1,2,3,4", f.acct.ID() + ":1,2"} {

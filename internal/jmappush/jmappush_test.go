@@ -811,3 +811,31 @@ func equalJSON(a, b any) bool {
 	y, _ := json.Marshal(b)
 	return bytes.Equal(x, y)
 }
+
+// Changes to identities and submissions are told of to subscriptions that
+// want them, and only to those.
+func TestIdentityAndSubmissionChanges(t *testing.T) {
+	f := newFixture(t, options{})
+	all, mail := newClient(t), newClient(t)
+	id := f.subscribe("phone", all, nil)
+	f.verify("phone", all, id)
+	onlyMail := f.subscribe("phone", mail, map[string]any{"types": []string{"Email"}})
+	f.verify("phone", mail, onlyMail)
+	ctx := context.Background()
+
+	if _, err := f.idx.AddIdentity(ctx, store.Identity{Email: "alias@example.org"}); err != nil {
+		t.Fatal(err)
+	}
+	msg := all.read(t, f.waitRequests(3)[2])
+	if !equalJSON(msg["changed"], map[string]any{f.acct.ID(): map[string]any{"Identity": f.states().Identity}}) {
+		t.Errorf("after a new identity: %v", msg["changed"])
+	}
+	if _, err := f.idx.AddSubmission(ctx, store.Submission{Identity: "i1", Email: "e1", Thread: "t1"}); err != nil {
+		t.Fatal(err)
+	}
+	msg = all.read(t, f.waitRequests(4)[3])
+	if !equalJSON(msg["changed"], map[string]any{f.acct.ID(): map[string]any{"EmailSubmission": f.states().EmailSubmission}}) {
+		t.Errorf("after a submission: %v", msg["changed"])
+	}
+	f.quiet(4) // nothing for the subscription that wants mail only
+}

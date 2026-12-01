@@ -121,23 +121,38 @@ func readEventParams(r *http.Request) (eventParams, error) {
 	return params, nil
 }
 
+// eventTypes are the types an event id holds the states of, in order.
+var eventTypes = []string{"Mailbox", "Email", "Thread", "EmailDelivery", "Identity", "EmailSubmission"}
+
 // eventID encodes an account's states, so that a client that reconnects
 // with it as Last-Event-ID can be told what it missed.
 func eventID(account string, states map[string]string) string {
-	return account + ":" + states["Mailbox"] + "," + states["Email"] + "," + states["Thread"] + "," + states["EmailDelivery"]
+	parts := make([]string, len(eventTypes))
+	for i, t := range eventTypes {
+		parts[i] = states[t]
+	}
+	return account + ":" + strings.Join(parts, ",")
 }
 
 // parseEventID reads an event id made by eventID for the given account.
+// An id from before identities and submissions were told of holds the
+// first four states only; the others then count as changed.
 func parseEventID(id, account string) (map[string]string, bool) {
 	rest, ok := strings.CutPrefix(id, account+":")
 	if !ok {
 		return nil, false
 	}
 	parts := strings.Split(rest, ",")
-	if len(parts) != 4 {
+	if len(parts) != len(eventTypes) && len(parts) != 4 {
 		return nil, false
 	}
-	return map[string]string{"Mailbox": parts[0], "Email": parts[1], "Thread": parts[2], "EmailDelivery": parts[3]}, true
+	states := make(map[string]string, len(eventTypes))
+	for i, t := range eventTypes {
+		if i < len(parts) {
+			states[t] = parts[i]
+		}
+	}
+	return states, true
 }
 
 // serveEvents is the event source.
