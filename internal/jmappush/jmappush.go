@@ -1,7 +1,9 @@
-// Package jmappush tells JMAP clients when something has changed, by push
-// subscriptions (RFC 8620, section 7.2): a client gives an address, and the
-// server posts a short message there whenever the state of something the
-// client wants to hear about moves on.
+// Package jmappush tells JMAP clients when something has changed (RFC
+// 8620, section 7): by push subscriptions, where a client gives an address
+// and the server posts a short message there whenever the state of
+// something the client wants to hear about moves on, and by the event
+// source, a stream of the same messages for a client that keeps a
+// connection open.
 //
 // Messages go out through the push sender, so only to allowed hosts, and
 // are encrypted to the client's keys (RFC 8291). The address and keys are
@@ -96,9 +98,15 @@ type Pusher struct {
 	// New returns.
 	armed map[*jmap.Account]<-chan struct{}
 
+	// quit ends the event streams. It is cancelled when Run's context is.
+	quit context.Context
+	end  context.CancelFunc
+
 	mu      sync.Mutex
-	tracked map[string]*tracked // by subscription id
-	made    uint64              // how many tracked entries have been made
+	tracked map[string]*tracked  // by subscription id
+	made    uint64               // how many tracked entries have been made
+	streams map[string][]*stream // the open event streams, oldest first, by account and device
+	open    int                  // how many event streams are open
 }
 
 // tracked is what the pusher remembers of a verified subscription between
@@ -125,8 +133,9 @@ type verification struct {
 	sub     store.Subscription
 }
 
-// New registers PushSubscription/get and PushSubscription/set on the
-// server and returns a Pusher, which sends nothing until Run.
+// New registers PushSubscription/get, PushSubscription/set and the event
+// source on the server and returns a Pusher, which sends nothing until
+// Run.
 //
 // Each verified subscription is told of the changes made after New
 // returns, and of none before: a client that comes back looks for itself.
@@ -149,7 +158,9 @@ func New(opts Options) (*Pusher, error) {
 		verifications: make(chan verification, queuedVerifications),
 		armed:         make(map[*jmap.Account]<-chan struct{}),
 		tracked:       make(map[string]*tracked),
+		streams:       make(map[string][]*stream),
 	}
+	p.quit, p.end = context.WithCancel(context.Background())
 	if p.log == nil {
 		p.log = slog.Default()
 	}
@@ -164,6 +175,7 @@ func New(opts Options) (*Pusher, error) {
 	}
 	p.server.Register("PushSubscription/get", jmap.CapCore, p.get)
 	p.server.Register("PushSubscription/set", jmap.CapCore, p.set)
+	p.server.HandleStream("GET "+eventsPath, p.serveEvents)
 	return p, nil
 }
 
@@ -203,10 +215,12 @@ type sent struct {
 }
 
 // Run sends verification messages and state changes until ctx is
-// cancelled, then waits for those on their way.
+// cancelled, then waits for those on their way. Event streams stay open
+// while it runs and end with it.
 func (p *Pusher) Run(ctx context.Context) error {
 	var wg sync.WaitGroup
 	defer wg.Wait()
+	defer p.end()
 
 	changed := make(chan *jmap.Account, len(p.accounts))
 	for _, a := range p.accounts {
