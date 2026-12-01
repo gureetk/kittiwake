@@ -86,37 +86,58 @@ func emailQuery(ctx context.Context, c *jmap.Call) (any, error) {
 		return nil, err
 	}
 
-	total := len(ids)
-	start := args.Position
-	if args.Anchor != nil {
-		i := slices.Index(ids, *args.Anchor)
-		if i < 0 {
-			return nil, &jmap.MethodError{Type: "anchorNotFound"}
-		}
-		start = i + args.AnchorOffset
-	} else if start < 0 {
-		start += total
+	start, shown, err := page(ids, args.Position, args.Anchor, args.AnchorOffset, args.Limit, maxQueryLimit)
+	if err != nil {
+		return nil, err
 	}
-	start = max(0, min(start, total))
-	limit := maxQueryLimit
-	if args.Limit != nil && *args.Limit < limit {
-		limit = *args.Limit
-	}
-	end := min(total, start+limit)
 	out := map[string]any{
 		"accountId":           args.AccountID,
 		"queryState":          state,
 		"canCalculateChanges": true,
 		"position":            start,
-		"ids":                 ids[start:end],
+		"ids":                 shown,
 	}
 	if args.CalculateTotal {
-		out["total"] = total
+		out["total"] = len(ids)
 	}
 	if args.Limit == nil || *args.Limit > maxQueryLimit {
 		out["limit"] = maxQueryLimit
 	}
 	return out, nil
+}
+
+// page returns the stretch of a query's results that a call asks for, and
+// where in the results it starts (RFC 8620, 5.5). It starts at position,
+// counted back from the end if negative, or at the anchor, moved by
+// anchorOffset, and holds at most limit ids if limit is given, and at most
+// most if that is above zero. A client may send any number for any of
+// them: nothing here is added up before it has been brought within the
+// length of the results.
+func page(ids []string, position int, anchor *string, anchorOffset int, limit *int, most int) (int, []string, error) {
+	if limit != nil && *limit < 0 {
+		return 0, nil, &jmap.MethodError{Type: "invalidArguments", Description: "limit is negative"}
+	}
+	total := len(ids)
+	start := position
+	switch {
+	case anchor != nil:
+		i := slices.Index(ids, *anchor)
+		if i < 0 {
+			return 0, nil, &jmap.MethodError{Type: "anchorNotFound"}
+		}
+		start = i + max(-total, min(anchorOffset, total))
+	case start < 0:
+		start += total
+	}
+	start = max(0, min(start, total))
+	n := total - start
+	if limit != nil {
+		n = min(n, *limit)
+	}
+	if most > 0 {
+		n = min(n, most)
+	}
+	return start, ids[start : start+n], nil
 }
 
 // buildQuery turns the filter and sort of Email/query or queryChanges into
