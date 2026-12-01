@@ -21,6 +21,33 @@ type Call struct {
 
 	User  *User
 	Using []string
+
+	// created maps the creation ids of this request to the ids the server
+	// gave the objects (RFC 8620, section 3.3). It is shared by the calls
+	// of one request.
+	created map[string]string
+}
+
+// Created records the id the server gave an object the call created under
+// a creation id, so that later calls in the request can refer to it as
+// "#" and the creation id, and the response's createdIds holds it.
+func (c *Call) Created(creationID, id string) {
+	if c.created != nil {
+		c.created[creationID] = id
+	}
+}
+
+// ResolveID returns the id an id argument stands for: the id itself, or
+// for one written as "#" and a creation id, the id of the object created
+// under it earlier in the request. It reports false for a creation id it
+// does not know.
+func (c *Call) ResolveID(id string) (string, bool) {
+	creation, ok := strings.CutPrefix(id, "#")
+	if !ok {
+		return id, true
+	}
+	got, ok := c.created[creation]
+	return got, ok
 }
 
 // Decode reads the call's arguments into v. Arguments of the wrong type
@@ -119,13 +146,17 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request, u *User) {
 		calls[i].args = parts[1]
 	}
 
+	created := make(map[string]string, len(req.CreatedIDs))
+	for k, v := range req.CreatedIDs {
+		created[k] = v
+	}
 	responses := []*response{}
 	var names []string
 	for _, c := range calls {
 		names = append(names, c.name)
 		args, err := resolveReferences(c.args, responses)
 		if err == nil {
-			call := &Call{Name: c.name, ID: c.id, Args: args, User: u, Using: req.Using}
+			call := &Call{Name: c.name, ID: c.id, Args: args, User: u, Using: req.Using, created: created}
 			responses = append(responses, s.dispatch(r.Context(), call)...)
 			continue
 		}
@@ -137,7 +168,7 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request, u *User) {
 		"sessionState":    s.session(u)["state"],
 	}
 	if req.CreatedIDs != nil {
-		out["createdIds"] = req.CreatedIDs
+		out["createdIds"] = created
 	}
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(out); err != nil {

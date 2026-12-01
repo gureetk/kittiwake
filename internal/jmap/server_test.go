@@ -470,3 +470,73 @@ func TestEvaluate(t *testing.T) {
 		}
 	}
 }
+
+// Objects a call creates can be named by their creation ids in later calls
+// of the same request, and the response says which ids they got.
+func TestCreationIDs(t *testing.T) {
+	f := newFixture(t, "https://mail.example.org", func(s *Server) {
+		s.Register("Test/create", CapCore, func(_ context.Context, call *Call) (any, error) {
+			var args struct {
+				Create []string `json:"create"`
+			}
+			if err := call.Decode(&args); err != nil {
+				return nil, err
+			}
+			for _, k := range args.Create {
+				call.Created(k, "id-"+k)
+			}
+			return map[string]any{}, nil
+		})
+		s.Register("Test/resolve", CapCore, func(_ context.Context, call *Call) (any, error) {
+			var args struct {
+				IDs []string `json:"ids"`
+			}
+			if err := call.Decode(&args); err != nil {
+				return nil, err
+			}
+			out := map[string]any{}
+			for _, id := range args.IDs {
+				if got, ok := call.ResolveID(id); ok {
+					out[id] = got
+				} else {
+					out[id] = nil
+				}
+			}
+			return out, nil
+		})
+	})
+	resolve := `["Test/resolve",{"ids":["#k1","#k2","#given","#unknown","plain"]},"c2"]`
+	status, out := f.api(`{"using":["urn:ietf:params:jmap:core"],"methodCalls":[` +
+		`["Test/create",{"create":["k1","k2"]},"c1"],` + resolve + `],"createdIds":{"given":"id-given"}}`)
+	if status != http.StatusOK {
+		t.Fatalf("status %d", status)
+	}
+	got := responses(t, out)[1][1].(map[string]any)
+	want := map[string]any{"#k1": "id-k1", "#k2": "id-k2", "#given": "id-given", "#unknown": nil, "plain": "plain"}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%s resolved to %v, want %v", k, got[k], v)
+		}
+	}
+	ids, _ := out["createdIds"].(map[string]any)
+	if len(ids) != 3 || ids["k1"] != "id-k1" || ids["given"] != "id-given" {
+		t.Errorf("createdIds %v", out["createdIds"])
+	}
+
+	// Without createdIds in the request there is none in the response, but
+	// creation ids still work within the request.
+	_, out = f.api(`{"using":["urn:ietf:params:jmap:core"],"methodCalls":[` +
+		`["Test/create",{"create":["k1"]},"c1"],` + resolve + `]}`)
+	if _, ok := out["createdIds"]; ok {
+		t.Errorf("createdIds in the response though the request had none: %v", out["createdIds"])
+	}
+	if got := responses(t, out)[1][1].(map[string]any); got["#k1"] != "id-k1" {
+		t.Errorf("#k1 resolved to %v", got["#k1"])
+	}
+
+	// A creation id does not carry over to the next request.
+	_, out = f.api(`{"using":["urn:ietf:params:jmap:core"],"methodCalls":[` + resolve + `]}`)
+	if got := responses(t, out)[0][1].(map[string]any); got["#k1"] != nil {
+		t.Errorf("#k1 from an earlier request resolved to %v", got["#k1"])
+	}
+}

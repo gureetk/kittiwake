@@ -108,4 +108,28 @@ CREATE TABLE devices (
     PRIMARY KEY (account, name)
 ) WITHOUT ROWID;
 `,
+
+	// 3: push subscriptions (RFC 8620, section 7.2). Each belongs to the
+	// device that made it and goes when the device does. And an index for
+	// the delivery state, which push messages carry.
+	`
+CREATE TABLE push_subscriptions (
+    account   INTEGER NOT NULL,
+    id        TEXT NOT NULL,          -- the JMAP id
+    device    TEXT NOT NULL,          -- the device that made it
+    client_id BLOB NOT NULL,          -- sealed: the deviceClientId it was given
+    url       BLOB NOT NULL,          -- sealed: where push messages go
+    keys      BLOB,                   -- sealed: the device's encryption keys, if it gave any
+    code      BLOB NOT NULL,          -- sealed: the verification code sent to it
+    verified  INTEGER NOT NULL DEFAULT 0,
+    expires   INTEGER,                -- Unix seconds, if it expires
+    types     TEXT,                   -- the types it wants, as a JSON list, or NULL for all
+    created   INTEGER NOT NULL,       -- Unix seconds
+    PRIMARY KEY (account, id),
+    FOREIGN KEY (account, device) REFERENCES devices(account, name) ON DELETE CASCADE
+) WITHOUT ROWID;
+
+-- For the delivery state, the latest message to join the index.
+CREATE INDEX changes_by_creation ON changes(account, type, created);
+`,
 }

@@ -249,6 +249,12 @@ type User struct {
 	device  string
 }
 
+// Device returns the name of the device the user signed in with.
+func (u *User) Device() string { return u.device }
+
+// Accounts returns the accounts the user may use.
+func (u *User) Accounts() []*Account { return []*Account{u.account} }
+
 // Account returns the account with the given id if the user may use it.
 func (u *User) Account(id string) (*Account, bool) {
 	if u.account.ID() == id {

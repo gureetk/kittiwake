@@ -204,6 +204,16 @@ func TestSealedColumnsAreNotInTheFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	_, err = a.AddSubscription(ctx, Subscription{
+		Device:   "phone",
+		ClientID: "needle-client",
+		URL:      "https://push.example.org/needle-address",
+		Keys:     &PushKeys{P256DH: "BNeedleKey", Auth: "NeedleAuth"},
+		Code:     "needle-code",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := st.db.Exec("PRAGMA wal_checkpoint(FULL)"); err != nil {
 		t.Fatal(err)
 	}
