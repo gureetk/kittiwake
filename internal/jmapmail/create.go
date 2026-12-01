@@ -139,7 +139,7 @@ func createEmail(ctx context.Context, src *Source, boxes map[string]store.Mailbo
 		received = t.UTC()
 	}
 
-	data, messageID, err := buildMessage(ctx, src, &e, fields, custom)
+	data, messageID, err := buildMessage(ctx, src, &e, fields, custom, maxSize)
 	var be *buildError
 	if errors.As(err, &be) {
 		return nil, invalidProperty(be.property, "%s", be.description), nil
@@ -147,18 +147,39 @@ func createEmail(ctx context.Context, src *Source, boxes map[string]store.Mailbo
 	if errors.Is(err, errNoBlob) {
 		return nil, &setError{Type: "blobNotFound", Description: "a part's blobId names no blob"}, nil
 	}
+	if errors.Is(err, errTooLarge) {
+		return nil, &setError{Type: "tooLarge", Description: fmt.Sprintf("the message would be more than the %d bytes allowed", maxSize)}, nil
+	}
 	if err != nil {
 		return nil, nil, err
-	}
-	if int64(len(data)) > maxSize {
-		return nil, &setError{Type: "tooLarge", Description: fmt.Sprintf("the message would be %d bytes; at most %d are allowed", len(data), maxSize)}, nil
 	}
 	return addMessage(ctx, src, box, kw, received, data, messageID)
 }
 
+// errTooLarge is what writing a message ends in once it is larger than a
+// message may be.
+var errTooLarge = errors.New("the message is too large")
+
+// capped passes on what is written to it until that comes to more than a
+// number of bytes, and refuses the rest. A message is put together from
+// parts the client names, and it may name a large one any number of times:
+// the size is held to as the message is built, not looked at afterwards.
+type capped struct {
+	w    io.Writer
+	left int64
+}
+
+func (c *capped) Write(p []byte) (int, error) {
+	if int64(len(p)) > c.left {
+		return 0, errTooLarge
+	}
+	c.left -= int64(len(p))
+	return c.w.Write(p)
+}
+
 // buildMessage writes the message as MIME, and returns it with its
-// Message-ID.
-func buildMessage(ctx context.Context, src *Source, e *emailCreate, fields map[string]json.RawMessage, custom []string) ([]byte, string, error) {
+// Message-ID. A message that would be larger than maxSize is errTooLarge.
+func buildMessage(ctx context.Context, src *Source, e *emailCreate, fields map[string]json.RawMessage, custom []string, maxSize int64) ([]byte, string, error) {
 	var h gomail.Header
 	h.Set("MIME-Version", "1.0")
 	sent := time.Now()
@@ -245,7 +266,7 @@ func buildMessage(ctx context.Context, src *Source, e *emailCreate, fields map[s
 	}
 	var buf bytes.Buffer
 	b := &builder{ctx: ctx, src: src, values: e.BodyValues}
-	if err := b.write(&buf, &h.Header, root); err != nil {
+	if err := b.write(&capped{w: &buf, left: maxSize}, &h.Header, root); err != nil {
 		return nil, "", err
 	}
 	return buf.Bytes(), messageID, nil

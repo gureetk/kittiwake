@@ -17,9 +17,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -116,6 +118,10 @@ type Server struct {
 
 	requests chan struct{} // one per request being served
 	failures *limiter
+
+	// stall is how long a request may go without a byte of it arriving,
+	// or an answer without a byte of it being taken. Tests lower it.
+	stall time.Duration
 }
 
 // method is a registered method.
@@ -165,6 +171,7 @@ func New(opts Options) (*Server, error) {
 		streams:  make(map[string]Handler),
 		requests: make(chan struct{}, limits.MaxConcurrentRequests),
 		failures: newLimiter(failureBurst, failureEvery),
+		stall:    stallLimit,
 	}
 	s.capabilities = map[string]any{
 		CapCore: map[string]any{
@@ -238,7 +245,7 @@ func (s *Server) Handler() http.Handler {
 	for pattern, h := range s.streams {
 		mux.HandleFunc(pattern, s.signedIn(h))
 	}
-	return headers(mux)
+	return headers(s.guarded(mux))
 }
 
 // headers sets what every answer carries: nothing is to be cached by the
@@ -250,6 +257,103 @@ func headers(next http.Handler) http.Handler {
 		next.ServeHTTP(w, r)
 	})
 }
+
+// guarded reports a handler that panics.
+//
+// net/http would catch the panic itself, and say so only to the server's
+// own log, which Kittiwake keeps at debug level because most of what goes
+// there is noise from the network. A handler that crashes is not noise.
+// The line names the method and the pattern of the path, never the path,
+// which may hold the name of a file. The connection is closed as net/http
+// would close it, since there is no telling how much of an answer has gone.
+func (s *Server) guarded(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			p := recover()
+			if p == nil {
+				return
+			}
+			if p != http.ErrAbortHandler {
+				s.log.Error("a request failed", "method", r.Method, "path", r.Pattern, "panic", fmt.Sprint(p))
+				s.log.Debug("where the request failed", "stack", string(debug.Stack()))
+			}
+			panic(http.ErrAbortHandler)
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+
+// stallLimit is how long a client may take over nothing: sending no byte
+// of a request it has begun, or taking none of an answer. A request that
+// is slow but moving is never cut short, whatever its size. Past the limit
+// the connection is closed, and with it the request gives back its place
+// among the requests under way and whatever connection to the mail server
+// it held. A reverse proxy in front usually gives up sooner than this.
+const stallLimit = 2 * time.Minute
+
+// paceChunk is how much of an answer is handed over at a time, each piece
+// with the full time to go: a large answer on a slow line is many pieces.
+const paceChunk = 32 << 10
+
+// paced holds a request and its answer to the stall limit.
+func (s *Server) paced(w http.ResponseWriter, r *http.Request) (http.ResponseWriter, func()) {
+	rc := http.NewResponseController(w)
+	r.Body = &pacedBody{ReadCloser: r.Body, rc: rc, limit: s.stall}
+	return &pacedWriter{ResponseWriter: w, rc: rc, limit: s.stall}, func() {
+		// What is left of the answer is sent after the handler returns,
+		// which may be long after it last wrote. net/http takes the limits
+		// off the connection again before the next request.
+		_ = rc.SetWriteDeadline(time.Now().Add(s.stall))
+	}
+}
+
+// pacedBody is a request's body, each read of which has the stall limit to
+// bring something.
+type pacedBody struct {
+	io.ReadCloser
+	rc    *http.ResponseController
+	limit time.Duration
+}
+
+func (b *pacedBody) Read(p []byte) (int, error) {
+	_ = b.rc.SetReadDeadline(time.Now().Add(b.limit))
+	n, err := b.ReadCloser.Read(p)
+	if err != nil {
+		// Past the end of the body net/http is reading on, to see whether
+		// the client is still there, and would take a time that runs out
+		// for the client going away.
+		_ = b.rc.SetReadDeadline(time.Time{})
+	}
+	return n, err
+}
+
+// pacedWriter is an answer, each piece of which has the stall limit to be
+// taken.
+type pacedWriter struct {
+	http.ResponseWriter
+	rc    *http.ResponseController
+	limit time.Duration
+}
+
+func (w *pacedWriter) Write(p []byte) (int, error) {
+	written := 0
+	for len(p) > 0 {
+		piece := p[:min(len(p), paceChunk)]
+		_ = w.rc.SetWriteDeadline(time.Now().Add(w.limit))
+		n, err := w.ResponseWriter.Write(piece)
+		written += n
+		if err != nil {
+			return written, err
+		}
+		p = p[len(piece):]
+	}
+	return written, nil
+}
+
+// Flush and Unwrap let a handler, and http.ResponseController, reach what
+// the answer underneath can do.
+func (w *pacedWriter) Flush()                      { _ = w.rc.Flush() }
+func (w *pacedWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 // apiPath and the others are the server's addresses, as clients are told
 // them.
@@ -291,7 +395,9 @@ func (s *Server) signedIn(next Handler) http.HandlerFunc {
 }
 
 // authed runs next for a request that signs in correctly, once one of the
-// request slots is free, and answers 401 for one that does not.
+// request slots is free, and answers 401 for one that does not. The
+// request and its answer are held to the stall limit, so that a client
+// that stops halfway does not keep the slot.
 func (s *Server) authed(next Handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		u, ok := s.signIn(w, r)
@@ -307,6 +413,8 @@ func (s *Server) authed(next Handler) http.HandlerFunc {
 			writeProblem(w, problemLimit("maxConcurrentRequests", "too many requests at once"))
 			return
 		}
+		w, done := s.paced(w, r)
+		defer done()
 		next(w, r, u)
 	}
 }

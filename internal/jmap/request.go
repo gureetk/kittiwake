@@ -136,14 +136,15 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request, u *User) {
 		return // the client went away
 	}
 
-	var raw any
-	if err := json.Unmarshal(buf.Bytes(), &raw); err != nil {
+	// Read once, into the request's own shape: a list that is given, even
+	// an empty one, is not nil afterwards.
+	var req request
+	var syntax *json.SyntaxError
+	switch err := json.Unmarshal(buf.Bytes(), &req); {
+	case errors.As(err, &syntax):
 		writeProblem(w, problemNotJSON("the request is not valid JSON"))
 		return
-	}
-	var req request
-	obj, isObject := raw.(map[string]any)
-	if !isObject || obj["using"] == nil || obj["methodCalls"] == nil || json.Unmarshal(buf.Bytes(), &req) != nil {
+	case err != nil || req.Using == nil || req.MethodCalls == nil:
 		writeProblem(w, problemNotRequest("a request is an object with \"using\" and \"methodCalls\""))
 		return
 	}
