@@ -93,23 +93,7 @@ func quotaGet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (any, error
 	if err != nil {
 		return nil, fromServer(err)
 	}
-	list := []map[string]any{}
-	notFound := []string{}
-	if args.IDs == nil {
-		for _, q := range all {
-			list = append(list, pick(q, props))
-		}
-	} else {
-		for _, want := range *args.IDs {
-			i := slices.IndexFunc(all, func(q map[string]any) bool { return q["id"] == want })
-			switch {
-			case i >= 0 && !slices.ContainsFunc(list, func(o map[string]any) bool { return o["id"] == want }):
-				list = append(list, pick(all[i], props))
-			case i < 0 && !slices.Contains(notFound, want):
-				notFound = append(notFound, want)
-			}
-		}
-	}
+	list, notFound := getList(args.IDs, props, all, func(q map[string]any) map[string]any { return q })
 	return map[string]any{"accountId": args.AccountID, "state": state, "list": list, "notFound": notFound}, nil
 }
 
@@ -151,7 +135,7 @@ func quotaQuery(ctx context.Context, c *jmap.Call) (any, error) {
 	if args.Limit != nil && *args.Limit < 0 {
 		return nil, &jmap.MethodError{Type: "invalidArguments", Description: "limit is negative"}
 	}
-	match, err := quotaFilter(args.Filter, 0)
+	match, err := filterMatch(args.Filter, 0, quotaCondition)
 	if err != nil {
 		return nil, err
 	}
@@ -202,49 +186,10 @@ func quotaQuery(ctx context.Context, c *jmap.Call) (any, error) {
 	return out, nil
 }
 
-// quotaFilter reads a Quota/query filter: name (contained in the name),
-// scope and resourceType (exactly), and type (one of the types), joined by
-// AND, OR and NOT.
-func quotaFilter(raw json.RawMessage, depth int) (func(map[string]any) bool, error) {
-	if len(raw) == 0 || isNull(raw) {
-		return func(map[string]any) bool { return true }, nil
-	}
-	if depth > 10 {
-		return nil, unsupportedFilter("the filter is nested too deeply")
-	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
-		return nil, &jmap.MethodError{Type: "invalidArguments", Description: "a filter is an object"}
-	}
-	if op, ok := fields["operator"]; ok {
-		var operator string
-		var conditions []json.RawMessage
-		if json.Unmarshal(op, &operator) != nil || json.Unmarshal(fields["conditions"], &conditions) != nil {
-			return nil, &jmap.MethodError{Type: "invalidArguments", Description: "a filter operator needs operator and conditions"}
-		}
-		var parts []func(map[string]any) bool
-		for _, cond := range conditions {
-			m, err := quotaFilter(cond, depth+1)
-			if err != nil {
-				return nil, err
-			}
-			parts = append(parts, m)
-		}
-		some := func(q map[string]any) bool {
-			return slices.ContainsFunc(parts, func(p func(map[string]any) bool) bool { return p(q) })
-		}
-		switch operator {
-		case "AND":
-			return func(q map[string]any) bool {
-				return !slices.ContainsFunc(parts, func(p func(map[string]any) bool) bool { return !p(q) })
-			}, nil
-		case "OR":
-			return some, nil
-		case "NOT":
-			return func(q map[string]any) bool { return !some(q) }, nil
-		}
-		return nil, unsupportedFilter("operator " + operator)
-	}
+// quotaCondition reads a condition of a Quota/query filter: name
+// (contained in the name), scope and resourceType (exactly), and type (one
+// of the types).
+func quotaCondition(fields map[string]json.RawMessage) ([]func(map[string]any) bool, error) {
 	var tests []func(map[string]any) bool
 	for name, value := range fields {
 		var s string
@@ -264,9 +209,7 @@ func quotaFilter(raw json.RawMessage, depth int) (func(map[string]any) bool, err
 			return nil, unsupportedFilter("no condition " + name)
 		}
 	}
-	return func(q map[string]any) bool {
-		return !slices.ContainsFunc(tests, func(t func(map[string]any) bool) bool { return !t(q) })
-	}, nil
+	return tests, nil
 }
 
 // quotaQueryChanges answers that it cannot, as Quota/query says.

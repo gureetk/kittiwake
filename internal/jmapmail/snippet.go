@@ -122,24 +122,13 @@ type snippetTerms struct {
 // read collects the terms of a filter. Conditions under NOT are walked so
 // that the filter is checked, but their terms are not kept.
 func (t *snippetTerms) read(raw json.RawMessage, negated bool, depth int) error {
-	if len(raw) == 0 || isNull(raw) {
-		return nil
+	op, fields, err := filterNode(raw, depth)
+	if err != nil {
+		return err
 	}
-	if depth > 10 {
-		return unsupportedFilter("the filter is nested too deeply")
-	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
-		return &jmap.MethodError{Type: "invalidArguments", Description: "a filter is an object"}
-	}
-	if op, ok := fields["operator"]; ok {
-		var operator string
-		var conditions []json.RawMessage
-		if json.Unmarshal(op, &operator) != nil || json.Unmarshal(fields["conditions"], &conditions) != nil {
-			return &jmap.MethodError{Type: "invalidArguments", Description: "a filter operator needs operator and conditions"}
-		}
-		for _, cond := range conditions {
-			if err := t.read(cond, negated || operator == "NOT", depth+1); err != nil {
+	if op != nil {
+		for _, cond := range op.conditions {
+			if err := t.read(cond, negated || op.operator == "NOT", depth+1); err != nil {
 				return err
 			}
 		}

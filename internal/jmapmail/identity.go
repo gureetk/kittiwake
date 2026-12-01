@@ -121,23 +121,7 @@ func identityGet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (any, er
 	if err != nil {
 		return nil, err
 	}
-	list := []map[string]any{}
-	notFound := []string{}
-	if args.IDs == nil {
-		for _, id := range all {
-			list = append(list, pick(identityObject(id), props))
-		}
-	} else {
-		for _, want := range *args.IDs {
-			i := slices.IndexFunc(all, func(id store.Identity) bool { return id.ID == want })
-			switch {
-			case i >= 0 && !slices.ContainsFunc(list, func(o map[string]any) bool { return o["id"] == want }):
-				list = append(list, pick(identityObject(all[i]), props))
-			case i < 0 && !slices.Contains(notFound, want):
-				notFound = append(notFound, want)
-			}
-		}
-	}
+	list, notFound := getList(args.IDs, props, all, identityObject)
 	return map[string]any{"accountId": args.AccountID, "state": state, "list": list, "notFound": notFound}, nil
 }
 
