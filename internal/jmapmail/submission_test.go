@@ -1,12 +1,19 @@
 package jmapmail
 
 import (
+	"bytes"
+	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
+	"net/http"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/gureetk/kittiwake/internal/imaptest"
+	"github.com/gureetk/kittiwake/internal/smtpsend"
 	"github.com/gureetk/kittiwake/internal/smtptest"
 )
 
@@ -222,6 +229,200 @@ func TestSendAndDestroyTheMessage(t *testing.T) {
 	}
 }
 
+// sendAndFile is how an app sends a draft: submit it, and have it moved to
+// Sent once it has gone.
+func (f *fixture) sendAndFile(email, drafts, sent string) []any {
+	return []any{"EmailSubmission/set", map[string]any{"accountId": f.acct,
+		"create": map[string]any{"send": map[string]any{"identityId": f.identity("user@example.org"), "emailId": email}},
+		"onSuccessUpdateEmail": map[string]any{"#send": map[string]any{
+			"mailboxIds/" + drafts: nil, "mailboxIds/" + sent: true, "keywords/$draft": nil,
+		}},
+	}, "1"}
+}
+
+// filed reports whether a message is in the given mailbox and no draft.
+func (f *fixture) filed(email, mailbox string) bool {
+	got := f.get(email, map[string]any{"properties": []string{"mailboxIds", "keywords"}})
+	return asJSON(got["mailboxIds"]) == `{"`+mailbox+`":true}` && asJSON(got["keywords"]) == `{"$seen":true}`
+}
+
+// A phone can lose its connection while its message is on the way to the
+// mail server. The message is sent all the same, and so that the app does
+// not send it again when it comes back, the rest is done too: the
+// submission is on record and the draft is filed.
+func TestSendingOutlivesTheClient(t *testing.T) {
+	f := newSendingFixture(t)
+	drafts, sent := f.drafts(), f.mailbox("Sent")
+	email := f.create(draft(drafts, "user@example.org", "friend@example.net"))["id"].(string)
+	release := f.smtp.HoldData()
+	defer release()
+
+	body, _ := json.Marshal(map[string]any{
+		"using":       []string{"urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", CapSubmission},
+		"methodCalls": []any{f.sendAndFile(email, drafts, sent)},
+	})
+	ctx, hangUp := context.WithCancel(context.Background())
+	req, _ := http.NewRequestWithContext(ctx, "POST", f.http.URL+"/jmap/api", bytes.NewReader(body))
+	req.SetBasicAuth(imaptest.Username, f.password)
+	gone := make(chan struct{})
+	go func() {
+		defer close(gone)
+		if res, err := http.DefaultClient.Do(req); err == nil {
+			res.Body.Close()
+		}
+	}()
+	waitFor(t, "the message to be on its way", func() bool { return slices.Contains(f.smtp.Commands(), "DATA") })
+	hangUp()
+	<-gone
+	release()
+
+	waitFor(t, "the message to be sent", func() bool { return len(f.smtp.Messages()) == 1 })
+	waitFor(t, "the submission to be on record", func() bool {
+		_, out := f.call("EmailSubmission/get", map[string]any{"ids": nil})
+		return len(out["list"].([]any)) == 1
+	})
+	waitFor(t, "the draft to be filed", func() bool { return f.filed(email, sent) })
+	if n := len(f.smtp.Messages()); n != 1 {
+		t.Errorf("%d messages sent, want 1", n)
+	}
+}
+
+// Once a message has gone, the call that sent it reports it as sent
+// whatever goes wrong afterwards, and does what was asked to be done with
+// the message. A client told that the call failed would send it again.
+func TestSentIsReportedThoughTheRecordFails(t *testing.T) {
+	f := newSendingFixture(t)
+	drafts, sent := f.drafts(), f.mailbox("Sent")
+	email := f.create(draft(drafts, "user@example.org", "friend@example.net"))["id"].(string)
+
+	// The index refuses to keep any submission.
+	db, err := sql.Open("sqlite3", "file:"+f.index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TRIGGER no_submissions BEFORE INSERT ON submissions BEGIN SELECT RAISE(ABORT, 'refused for the test'); END`); err != nil {
+		t.Fatal(err)
+	}
+
+	r := f.request([]any{f.sendAndFile(email, drafts, sent)})
+	if len(r) != 2 || r[0][0] != "EmailSubmission/set" || r[1][0] != "Email/set" {
+		t.Fatalf("responses %v", r)
+	}
+	created, _ := r[0][1].(map[string]any)["created"].(map[string]any)["send"].(map[string]any)
+	if created == nil || created["id"] == "" || created["undoStatus"] != "final" {
+		t.Errorf("a message that was sent is not reported as sent: %v", r[0][1])
+	}
+	if n := len(f.smtp.Messages()); n != 1 {
+		t.Errorf("%d messages sent, want 1", n)
+	}
+	if !f.filed(email, sent) {
+		t.Error("the draft was not filed")
+	}
+	if !strings.Contains(f.logs.String(), "the index could not record it") {
+		t.Errorf("the missing record is not in the log:\n%s", f.logs)
+	}
+}
+
+// failingSender sends its first message and fails on the next in a way
+// that is nobody's answer about that message.
+type failingSender struct {
+	Sender
+	sent int
+}
+
+func (s *failingSender) Send(ctx context.Context, env smtpsend.Envelope, msg []byte) (*smtpsend.Sent, error) {
+	if s.sent++; s.sent > 1 {
+		return nil, errors.New("something broke")
+	}
+	return s.Sender.Send(ctx, env, msg)
+}
+
+// A call that sends two messages and fails on the second still reports the
+// first as sent.
+func TestAFailureAfterASendDoesNotFailTheCall(t *testing.T) {
+	f := newSendingFixture(t)
+	drafts := f.drafts()
+	me := f.identity("user@example.org")
+	first := f.create(draft(drafts, "user@example.org", "friend@example.net"))["id"].(string)
+	second := f.create(draft(drafts, "user@example.org", "other@example.net"))["id"].(string)
+	f.src.Sender = &failingSender{Sender: f.src.Sender}
+
+	name, out := f.call("EmailSubmission/set", map[string]any{"create": map[string]any{
+		"a": map[string]any{"identityId": me, "emailId": first},
+		"b": map[string]any{"identityId": me, "emailId": second},
+	}})
+	if name != "EmailSubmission/set" {
+		t.Fatalf("the call failed although a message was sent: %s %v", name, out)
+	}
+	if c, _ := out["created"].(map[string]any); c == nil || c["a"] == nil || c["b"] != nil {
+		t.Errorf("created %v", out["created"])
+	}
+	if e := setErr(out, "notCreated", "b"); e["type"] != "forbiddenToSend" {
+		t.Errorf("the message that was not sent: %v", out["notCreated"])
+	}
+	if n := len(f.smtp.Messages()); n != 1 {
+		t.Errorf("%d messages sent, want 1", n)
+	}
+
+	// With nothing sent, the same failure fails the call, as before.
+	name, out = f.call("EmailSubmission/set", map[string]any{"create": map[string]any{
+		"b": map[string]any{"identityId": me, "emailId": second},
+	}})
+	if errorType(name, out) != "serverUnavailable" {
+		t.Errorf("a failure with nothing sent: %s %v", name, out)
+	}
+}
+
+// A submission made in a call can be named later in the same call by its
+// creation id.
+func TestSubmissionNamedInTheSameCall(t *testing.T) {
+	f := newSendingFixture(t)
+	email := f.create(draft(f.drafts(), "user@example.org", "friend@example.net"))["id"].(string)
+	_, out := f.call("EmailSubmission/set", map[string]any{
+		"create":  map[string]any{"a": map[string]any{"identityId": f.identity("user@example.org"), "emailId": email}},
+		"update":  map[string]any{"#a": map[string]any{"undoStatus": "final"}},
+		"destroy": []string{"#a"},
+	})
+	id := createdID(t, out, "a")
+	if asJSON(out["updated"]) != `{"#a":null}` || asJSON(out["destroyed"]) != `["`+id+`"]` {
+		t.Errorf("EmailSubmission/set: %v", out)
+	}
+}
+
+// Neither kind of blind copy is named in what is sent.
+func TestBlindCopiesAreNotNamed(t *testing.T) {
+	f := newSendingFixture(t)
+	blob := f.blob("From: User <user@example.org>\r\nTo: friend@example.net\r\nBcc: hidden@example.net\r\n" +
+		"Resent-Bcc: other@example.net\r\nSubject: Hello\r\nMessage-ID: <blind@example.org>\r\n\r\nHi.\r\n")
+	_, out := f.call("Email/import", map[string]any{"emails": map[string]any{"k1": map[string]any{
+		"blobId": blob, "mailboxIds": map[string]bool{f.drafts(): true}}}})
+	email := createdID(t, out, "k1")
+	if e := f.submit(map[string]any{"identityId": f.identity("user@example.org"), "emailId": email}); e != nil {
+		t.Fatal(e)
+	}
+	data := string(f.smtp.Messages()[0].Data)
+	if strings.Contains(data, "hidden@") || strings.Contains(data, "other@") || !strings.Contains(data, "Subject: Hello") {
+		t.Errorf("sent:\n%s", data)
+	}
+}
+
+// A message that has gone from the mail server cannot be sent, and that is
+// an answer about the message.
+func TestSendingAMessageThatIsGone(t *testing.T) {
+	f := newSendingFixture(t)
+	me := f.identity("user@example.org")
+	id, uid := f.id("plain"), f.uids["plain"]
+	f.imap.Remove("INBOX", uid)
+	e := f.submit(map[string]any{"identityId": me, "emailId": id})
+	if e["type"] != "invalidProperties" || asJSON(e["properties"]) != `["emailId"]` {
+		t.Errorf("sending a message that has gone: %v", e)
+	}
+	if f.stale.Load() == 0 {
+		t.Error("no sync was asked for")
+	}
+}
+
 // The return address comes from the Sender field when there is one, and
 // is the identity's own when that is not an address it allows.
 func TestReturnAddress(t *testing.T) {
@@ -420,17 +621,25 @@ func TestSendingNotSetUp(t *testing.T) {
 	}
 }
 
-func TestWithoutField(t *testing.T) {
+func TestWithoutFields(t *testing.T) {
 	for in, want := range map[string]string{
 		"From: a@example.org\r\nBcc: b@example.org,\r\n c@example.org\r\nTo: d@example.org\r\n\r\nBcc: in the body\r\n": "From: a@example.org\r\nTo: d@example.org\r\n\r\nBcc: in the body\r\n",
 		"bcc : b@example.org\nSubject: x\n\nbody":      "Subject: x\n\nbody",
 		"Subject: x\r\nBCC: b@example.org\r\n":         "Subject: x\r\n",
 		"Bcc-Like: kept\r\nX-Bcc: kept\r\n\r\n":        "Bcc-Like: kept\r\nX-Bcc: kept\r\n\r\n",
 		"Subject: x\r\n\tcontinued\r\nBcc: y\r\n\r\n.": "Subject: x\r\n\tcontinued\r\n\r\n.",
+		"Resent-Bcc: r@example.org\r\n folded\r\nResent-To: kept@example.org\r\nBcc: b@example.org\r\n\r\nbody": "Resent-To: kept@example.org\r\n\r\nbody",
+		"Bcc: b@example.org": "",
+		"":                   "",
 	} {
-		if got := string(withoutField([]byte(in), "Bcc")); got != want {
+		if got := string(withoutFields([]byte(in), "Bcc", "Resent-Bcc")); got != want {
 			t.Errorf("%q:\n got %q\nwant %q", in, got, want)
 		}
+	}
+	// A message with no such field is not copied.
+	msg := []byte("Subject: x\r\n\r\nBcc: only in the body\r\n")
+	if got := withoutFields(msg, "Bcc", "Resent-Bcc"); &got[0] != &msg[0] {
+		t.Error("a message with nothing to take out was copied")
 	}
 }
 
