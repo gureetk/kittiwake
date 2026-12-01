@@ -14,14 +14,14 @@ type filterOperator struct {
 }
 
 // filterNode reads one node of a filter, depth operators down: an
-// operator, or else the fields of a condition. Null is a condition with
-// no fields. Email/query reads its own, as the index wants it.
+// operator, which is AND, OR or NOT, or else the fields of a condition.
+// Null is a condition with no fields.
 func filterNode(raw json.RawMessage, depth int) (*filterOperator, map[string]json.RawMessage, error) {
 	if len(raw) == 0 || isNull(raw) {
 		return nil, nil, nil
 	}
 	if depth > maxFilterDepth {
-		return nil, nil, unsupportedFilter("the filter is nested too deeply")
+		return nil, nil, unsupportedFilter("the filter nests too deeply")
 	}
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
@@ -34,6 +34,9 @@ func filterNode(raw json.RawMessage, depth int) (*filterOperator, map[string]jso
 	var f filterOperator
 	if json.Unmarshal(op, &f.operator) != nil || json.Unmarshal(fields["conditions"], &f.conditions) != nil {
 		return nil, nil, &jmap.MethodError{Type: "invalidArguments", Description: "a filter operator needs operator and conditions"}
+	}
+	if f.operator != "AND" && f.operator != "OR" && f.operator != "NOT" {
+		return nil, nil, unsupportedFilter("unknown operator " + f.operator)
 	}
 	return &f, nil, nil
 }
@@ -64,12 +67,10 @@ func filterMatch[T any](raw json.RawMessage, depth int, condition func(map[strin
 	}
 	some := func(v T) bool { return slices.ContainsFunc(parts, func(p func(T) bool) bool { return p(v) }) }
 	switch operator {
-	case "AND":
-		return func(v T) bool { return !slices.ContainsFunc(parts, func(p func(T) bool) bool { return !p(v) }) }, nil
 	case "OR":
 		return some, nil
 	case "NOT":
 		return func(v T) bool { return !some(v) }, nil
 	}
-	return nil, unsupportedFilter("operator " + operator)
+	return func(v T) bool { return !slices.ContainsFunc(parts, func(p func(T) bool) bool { return !p(v) }) }, nil
 }
