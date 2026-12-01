@@ -110,6 +110,17 @@ type Account struct {
 	// first byte, which is normally port 993.
 	IMAP string `toml:"imap"`
 
+	// SMTP is the provider's submission server as host:port, through which
+	// JMAP apps send. Port 465 starts with TLS and any other port must offer
+	// STARTTLS, unless SMTPTLS says otherwise. It may be left out, and then
+	// the account cannot send. It logs in with the same username and
+	// password as IMAP.
+	SMTP string `toml:"smtp"`
+
+	// SMTPTLS is "implicit" to start with TLS, or "starttls" to ask for
+	// STARTTLS, whatever the port. It is only needed for an unusual port.
+	SMTPTLS string `toml:"smtp_tls"`
+
 	// Username is the login name for the mailbox.
 	Username string `toml:"username"`
 
@@ -342,6 +353,19 @@ func (a *Account) check() []error {
 		errs = append(errs, errors.New("imap is required, as host:port"))
 	} else if err := checkHostPort(a.IMAP); err != nil {
 		errs = append(errs, fmt.Errorf("imap: %w", err))
+	}
+
+	if a.SMTP != "" {
+		if err := checkHostPort(a.SMTP); err != nil {
+			errs = append(errs, fmt.Errorf("smtp: %w", err))
+		}
+	}
+	switch {
+	case a.SMTPTLS == "":
+	case a.SMTP == "":
+		errs = append(errs, errors.New("smtp_tls is set but smtp is not"))
+	case a.SMTPTLS != "implicit" && a.SMTPTLS != "starttls":
+		errs = append(errs, fmt.Errorf("smtp_tls must be \"implicit\" or \"starttls\", not %q", a.SMTPTLS))
 	}
 
 	switch {
@@ -611,6 +635,14 @@ func (c *Config) Warnings() []string {
 		if c.JMAP.AllowPlaintextPush {
 			warnings = append(warnings,
 				"jmap: allow_plaintext_push is on, so push messages to apps that give no keys are sent unencrypted")
+		}
+	}
+	for _, acct := range c.Accounts {
+		switch {
+		case acct.JMAPEnabled() && acct.SMTP == "":
+			warnings = append(warnings, fmt.Sprintf("account %q: smtp is not set, so JMAP apps cannot send from it", acct.Name))
+		case !acct.JMAPEnabled() && acct.SMTP != "":
+			warnings = append(warnings, fmt.Sprintf("account %q: smtp is only used in JMAP mode, which is off", acct.Name))
 		}
 	}
 	if runtime.GOOS == "windows" {

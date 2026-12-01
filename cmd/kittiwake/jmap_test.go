@@ -25,6 +25,7 @@ import (
 	"github.com/gureetk/kittiwake/internal/imapread"
 	"github.com/gureetk/kittiwake/internal/imaptest"
 	"github.com/gureetk/kittiwake/internal/pushtest"
+	"github.com/gureetk/kittiwake/internal/smtptest"
 	"github.com/gureetk/kittiwake/internal/webpush"
 )
 
@@ -132,9 +133,21 @@ func TestJMAPCommands(t *testing.T) {
 func TestJMAPMode(t *testing.T) {
 	srv := imaptest.NewServer(t)
 	srv.DeliverMessage("INBOX", "From: Alice <alice@example.org>\r\nSubject: Hello there\r\nMessage-ID: <1@example.org>\r\n\r\nHi.\r\n")
-	testOnly.tlsConfig = srv.TLSConfig()
+	smtp := smtptest.New(t, smtptest.Options{Username: imaptest.Username, Password: imaptest.Password})
+	trust := srv.TLSConfig()
+	trust.RootCAs.AddCert(smtp.Certificate())
+	testOnly.tlsConfig = trust
 	t.Cleanup(func() { testOnly.tlsConfig = nil })
 	config, _ := jmapConfig(t, srv)
+	text, err := os.ReadFile(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text = bytes.Replace(text, []byte("\n  [account.jmap]\n"),
+		[]byte(fmt.Sprintf("smtp = %q\nsmtp_tls = \"starttls\"\n\n  [account.jmap]\n", smtp.Addr)), 1)
+	if err := os.WriteFile(config, text, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if code, _, errs := runCommand(t, "-config", config, "key", "generate"); code != 0 {
 		t.Fatal(errs)
 	}
@@ -247,18 +260,59 @@ func TestJMAPMode(t *testing.T) {
 		t.Errorf("Identity/get: %s", b)
 	}
 
+	// A message written in the app is saved, sent through the provider's
+	// submission server, and filed in Sent.
+	identity := identities["methodResponses"].([]any)[0].([]any)[1].(map[string]any)["list"].([]any)[0].(map[string]any)["id"].(string)
+	boxes := api(`[["Mailbox/get",{"accountId":"` + account + `","properties":["name"]},"b"]]`)
+	byName := map[string]string{}
+	for _, b := range boxes["methodResponses"].([]any)[0].([]any)[1].(map[string]any)["list"].([]any) {
+		byName[b.(map[string]any)["name"].(string)] = b.(map[string]any)["id"].(string)
+	}
+	drafts, inbox := byName["Receipts"], byName["INBOX"]
+	if drafts == "" || inbox == "" {
+		t.Fatalf("mailboxes %v", byName)
+	}
+	sent := api(`[["Email/set",{"accountId":"` + account + `","create":{"d":{"mailboxIds":{"` + drafts + `":true},"keywords":{"$draft":true},` +
+		`"from":[{"email":"` + imaptest.Username + `"}],"to":[{"email":"carol@example.net"}],"subject":"Sent from the app",` +
+		`"textBody":[{"partId":"t","type":"text/plain"}],"bodyValues":{"t":{"value":"Hello."}}}}},"e"],` +
+		`["EmailSubmission/set",{"accountId":"` + account + `","create":{"s":{"identityId":"` + identity + `","emailId":"#d"}},` +
+		`"onSuccessUpdateEmail":{"#s":{"mailboxIds/` + drafts + `":null,"mailboxIds/` + inbox + `":true,"keywords/$draft":null}}},"s"]]`)
+	if b, _ := json.Marshal(sent["methodResponses"]); !strings.Contains(string(b), `"created":{"s":{`) || strings.Count(string(b), `"Email/set"`) != 2 {
+		t.Fatalf("sending: %s", b)
+	}
+	if msgs := smtp.Messages(); len(msgs) != 1 || msgs[0].From != imaptest.Username || len(msgs[0].To) != 1 || msgs[0].To[0] != "carol@example.net" {
+		t.Errorf("the submission server got %v", msgs)
+	}
+	if subject, _ := smtptest.Header(smtp.Messages()[0].Data, "Subject"); subject != "Sent from the app" {
+		t.Errorf("subject %q", subject)
+	}
+	// Filed away: without UIDPLUS the copy it was moved from stays, marked
+	// deleted.
+	if contents, err := reader.Contents(context.Background(), "Receipts"); err != nil {
+		t.Error(err)
+	} else {
+		for uid, flags := range contents.Flags {
+			if !slices.Contains(flags, `\Deleted`) {
+				t.Errorf("message %d is still where the draft was saved, with %q", uid, flags)
+			}
+		}
+	}
+
 	cancel()
 	if code := <-exit; code != 0 {
 		t.Fatalf("exit %d", code)
 	}
 	log := stderr.String()
-	for _, private := range []string{password, imaptest.Password, "Hello there", "Second one", "alice@"} {
+	for _, private := range []string{password, imaptest.Password, "Hello there", "Second one", "alice@", "carol@", "Sent from the app"} {
 		if strings.Contains(log, private) {
 			t.Errorf("the log holds %q", private)
 		}
 	}
 	if !strings.Contains(log, `msg=stopped`) {
 		t.Error("no clean stop")
+	}
+	if !strings.Contains(log, `msg="message sent"`) {
+		t.Error("sending was not logged")
 	}
 }
 
