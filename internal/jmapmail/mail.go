@@ -58,6 +58,10 @@ type Source struct {
 	// Logger records messages sent, by id and number of recipients. It may
 	// be nil.
 	Logger *slog.Logger
+
+	// Quotas reads the mail server's quotas. It may be nil, and then the
+	// account has none.
+	Quotas func(ctx context.Context) ([]imapread.Quota, error)
 }
 
 // Sender hands messages to the mail provider for sending;
@@ -72,6 +76,7 @@ type Sender interface {
 func Register(s *jmap.Server) {
 	s.SetCapability(jmap.CapMail, map[string]any{})
 	s.SetCapability(CapSubmission, map[string]any{})
+	s.SetCapability(CapQuota, map[string]any{})
 	limits := s.Limits()
 	s.Register("Mailbox/get", jmap.CapMail, func(ctx context.Context, c *jmap.Call) (any, error) { return mailboxGet(ctx, c, limits) })
 	s.Register("Email/query", jmap.CapMail, emailQuery)
@@ -89,6 +94,10 @@ func Register(s *jmap.Server) {
 	s.Register("Email/changes", jmap.CapMail, changes(store.TypeEmail, false))
 	s.Register("Thread/changes", jmap.CapMail, changes(store.TypeThread, false))
 	s.Register("Email/queryChanges", jmap.CapMail, emailQueryChanges)
+	s.Register("Quota/get", CapQuota, func(ctx context.Context, c *jmap.Call) (any, error) { return quotaGet(ctx, c, limits) })
+	s.Register("Quota/changes", CapQuota, quotaChanges)
+	s.Register("Quota/query", CapQuota, quotaQuery)
+	s.Register("Quota/queryChanges", CapQuota, quotaQueryChanges)
 	s.Register("SearchSnippet/get", jmap.CapMail, func(ctx context.Context, c *jmap.Call) (any, error) { return searchSnippetGet(ctx, c, limits) })
 	s.Register("Email/set", jmap.CapMail, func(ctx context.Context, c *jmap.Call) (any, error) { return emailSet(ctx, c, limits) })
 	s.Register("Email/import", jmap.CapMail, func(ctx context.Context, c *jmap.Call) (any, error) { return emailImport(ctx, c, limits) })
@@ -115,6 +124,7 @@ func AccountCapabilities(limits jmap.Limits) map[string]any {
 			"maxDelayedSend":       0,
 			"submissionExtensions": map[string]any{},
 		},
+		CapQuota: map[string]any{},
 	}
 }
 
