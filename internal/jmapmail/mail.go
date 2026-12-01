@@ -68,6 +68,7 @@ func Register(s *jmap.Server) {
 	s.Register("Email/set", jmap.CapMail, func(ctx context.Context, c *jmap.Call) (any, error) { return emailSet(ctx, c, limits) })
 	s.Register("Email/import", jmap.CapMail, func(ctx context.Context, c *jmap.Call) (any, error) { return emailImport(ctx, c, limits) })
 	s.Register("Email/copy", jmap.CapMail, emailCopy)
+	s.Register("Mailbox/set", jmap.CapMail, func(ctx context.Context, c *jmap.Call) (any, error) { return mailboxSet(ctx, c, limits) })
 	s.Handle("POST /jmap/upload/{account}/", upload(limits))
 	s.Handle("GET /jmap/download/{account}/{blob}/{name}", download)
 }
@@ -83,7 +84,7 @@ func AccountCapabilities(limits jmap.Limits) map[string]any {
 			"maxSizeMailboxName":         490,
 			"maxSizeAttachmentsPerEmail": limits.MaxSizeUpload,
 			"emailQuerySortOptions":      []string{"receivedAt", "sentAt", "size"},
-			"mayCreateTopLevelMailbox":   false,
+			"mayCreateTopLevelMailbox":   true,
 		},
 		CapSubmission: map[string]any{
 			"maxDelayedSend":       0,

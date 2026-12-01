@@ -290,8 +290,8 @@ func TestEmailSetReadOnly(t *testing.T) {
 	w := newWritableFixture(t)
 	_, boxes = w.call("Mailbox/get", map[string]any{"ids": []string{w.mailbox("INBOX")}})
 	rights = boxes["list"].([]any)[0].(map[string]any)["myRights"].(map[string]any)
-	if rights["maySetSeen"] != true || rights["mayAddItems"] != true || rights["mayRename"] != false {
-		t.Errorf("rights on a writable account %v", rights)
+	if rights["maySetSeen"] != true || rights["mayAddItems"] != true || rights["mayRename"] != false || rights["mayCreateChild"] != true {
+		t.Errorf("rights on a writable account's inbox %v", rights)
 	}
 }
 

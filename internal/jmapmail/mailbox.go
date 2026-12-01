@@ -67,7 +67,7 @@ func mailboxGet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (any, err
 // between.
 //
 // With writable, the messages in a mailbox that holds mail can be marked,
-// moved and deleted.
+// moved and deleted, and folders other than the inbox renamed and deleted.
 func mailboxObjects(boxes []store.Mailbox, counts map[string]store.Counts, writable bool) map[string]map[string]any {
 	byName := make(map[string]store.Mailbox, len(boxes))
 	for _, b := range boxes {
@@ -94,7 +94,8 @@ func mailboxObjects(boxes []store.Mailbox, counts map[string]store.Counts, writa
 			order = o
 		}
 		n := counts[b.ID]
-		writable := writable && b.Selectable
+		items := writable && b.Selectable
+		folder := writable && b.Role != "inbox"
 		out[b.ID] = map[string]any{
 			"id":            b.ID,
 			"name":          name,
@@ -105,16 +106,16 @@ func mailboxObjects(boxes []store.Mailbox, counts map[string]store.Counts, writa
 			"unreadEmails":  n.Unread,
 			"totalThreads":  n.Threads,
 			"unreadThreads": n.UnreadThreads,
-			// Folders themselves cannot be changed yet, nor mail sent.
+			// Mail is not sent yet. The inbox stays where it is.
 			"myRights": map[string]bool{
 				"mayReadItems":   b.Selectable,
-				"mayAddItems":    writable,
-				"mayRemoveItems": writable,
-				"maySetSeen":     writable,
-				"maySetKeywords": writable,
-				"mayCreateChild": false,
-				"mayRename":      false,
-				"mayDelete":      false,
+				"mayAddItems":    items,
+				"mayRemoveItems": items,
+				"maySetSeen":     items,
+				"maySetKeywords": items,
+				"mayCreateChild": writable,
+				"mayRename":      folder,
+				"mayDelete":      folder,
 				"maySubmit":      false,
 			},
 			"isSubscribed": b.Subscribed,

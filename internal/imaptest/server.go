@@ -198,10 +198,32 @@ func (s *Server) CreateSpecialFolder(name string, use imap.MailboxAttr) {
 // RenameFolder renames a folder, as another mail client would.
 func (s *Server) RenameFolder(oldName, newName string) {
 	s.tb.Helper()
-	if err := s.user.Rename(oldName, newName, nil); err != nil {
+	if err := s.rename(oldName, newName); err != nil {
 		s.tb.Fatal(err)
 	}
+}
+
+// rename renames a folder and the folders under it, as RFC 3501 requires
+// and the in-memory mailbox does not do by itself.
+func (s *Server) rename(oldName, newName string) error {
+	if err := s.user.Rename(oldName, newName, nil); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	var inferiors []string
+	for name := range s.folders {
+		if strings.HasPrefix(name, oldName+"/") {
+			inferiors = append(inferiors, name)
+		}
+	}
+	s.mu.Unlock()
+	for _, name := range inferiors {
+		if err := s.user.Rename(name, newName+strings.TrimPrefix(name, oldName), nil); err != nil {
+			return err
+		}
+	}
 	s.renamed(oldName, newName)
+	return nil
 }
 
 // renamed moves what the server remembers about a folder, and the folders
@@ -620,11 +642,7 @@ func (sess *session) Delete(name string) error {
 }
 
 func (sess *session) Rename(oldName, newName string, options *imap.RenameOptions) error {
-	if err := sess.UserSession.Rename(oldName, newName, options); err != nil {
-		return err
-	}
-	sess.srv.renamed(oldName, newName)
-	return nil
+	return sess.srv.rename(oldName, newName)
 }
 
 func (sess *session) Subscribe(name string) error {

@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -228,6 +229,14 @@ func TestJMAPMode(t *testing.T) {
 	}
 	if flags := strings.Join(contents.Flags[second], " "); flags != `\Seen` {
 		t.Errorf("the message's flags on the server: %q", flags)
+	}
+	made := api(`[["Mailbox/set",{"accountId":"` + account + `","create":{"k1":{"name":"Receipts"}}},"m"]]`)
+	if b, _ := json.Marshal(made["methodResponses"]); !strings.Contains(string(b), `"created":{"k1":{`) {
+		t.Fatalf("Mailbox/set: %s", b)
+	}
+	folders, err := reader.Folders(context.Background())
+	if err != nil || !slices.ContainsFunc(folders, func(f imapread.Folder) bool { return f.Name == "Receipts" }) {
+		t.Errorf("the server's folders: %v, %v", folders, err)
 	}
 
 	cancel()
