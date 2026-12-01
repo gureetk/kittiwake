@@ -77,6 +77,10 @@ type Syncer struct {
 
 	dirtyMu sync.Mutex
 	dirty   map[string]bool // folders to sync whatever their status says
+
+	// betweenReads, in tests, runs after a folder has been read from the
+	// server and before it is read from the index.
+	betweenReads func(folder string)
 }
 
 // New returns a Syncer. Nothing happens until Run or Sweep.
@@ -308,17 +312,64 @@ type folderPlan struct {
 	newUIDs    []uint32
 }
 
+// planTries is how often a folder is read again because a client changed
+// a message while it was being read.
+const planTries = 3
+
+// read reads a folder from the server and then from the index, as they are
+// at one moment.
+//
+// The two cannot be read at once, and a client may change a message in
+// between: on the server, and then in the index, which it writes to at
+// once and does not leave to the next sweep. The index would then be ahead
+// of what was read from the server, and the difference would be taken for
+// a change on the server: a flag just set would be cleared again, and a
+// message just moved would be destroyed, to come back under another id.
+// The server would not be touched, and the next sweep would put the index
+// right, but clients would have been told. So both are read again if a
+// message changed in the index meanwhile. Nothing else writes messages to
+// the index while a sweep reads, since sweeps take turns.
+//
+// It reports false for a folder that is gone, and for one a client changed
+// on every try, which is left for the next sweep.
+func (sw *sweep) read(name string) (*imapread.Contents, *store.Mailbox, map[uint32]store.Indexed, bool, error) {
+	for try := 1; ; try++ {
+		before, err := sw.s.idx.State(sw.ctx, store.TypeEmail)
+		if err != nil {
+			return nil, nil, nil, false, err
+		}
+		contents, err := sw.s.r.Contents(sw.ctx, name)
+		if errors.Is(err, imapread.ErrNoFolder) {
+			return nil, nil, nil, false, nil // gone since it was listed; the next sweep sees that
+		}
+		if err != nil {
+			return nil, nil, nil, false, fmt.Errorf("reading a folder: %w", err)
+		}
+		if sw.s.betweenReads != nil {
+			sw.s.betweenReads(name)
+		}
+		box, uids, err := sw.s.idx.Folder(sw.ctx, name)
+		if err != nil {
+			return nil, nil, nil, false, err
+		}
+		after, err := sw.s.idx.State(sw.ctx, store.TypeEmail)
+		if err != nil {
+			return nil, nil, nil, false, err
+		}
+		if after == before {
+			return contents, box, uids, true, nil
+		}
+		if try == planTries {
+			sw.s.TriggerFolder(name)
+			return nil, nil, nil, false, nil
+		}
+	}
+}
+
 // plan compares one folder's content with the index.
 func (sw *sweep) plan(name string) error {
-	contents, err := sw.s.r.Contents(sw.ctx, name)
-	if errors.Is(err, imapread.ErrNoFolder) {
-		return nil // gone since it was listed; the next sweep sees that
-	}
-	if err != nil {
-		return fmt.Errorf("reading a folder: %w", err)
-	}
-	box, uids, err := sw.s.idx.Folder(sw.ctx, name)
-	if err != nil {
+	contents, box, uids, ok, err := sw.read(name)
+	if err != nil || !ok {
 		return err
 	}
 	p := &folderPlan{name: name, contents: contents}
