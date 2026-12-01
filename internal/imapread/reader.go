@@ -1,9 +1,11 @@
 // Package imapread reads a mailbox for JMAP mode, over short-lived IMAP
 // connections that are separate from the watcher's IDLE connections.
 //
-// It never changes the mailbox. Folders are opened with EXAMINE, which is
-// read-only, and message content is fetched with BODY.PEEK, which leaves the
-// \Seen flag alone. A test holds it to an allowlist of commands.
+// Reading never changes the mailbox. Folders are opened with EXAMINE,
+// which is read-only, and message content is fetched with BODY.PEEK, which
+// leaves the \Seen flag alone. A test holds the Reader to an allowlist of
+// commands. Changes go through a Writer, which uses the same connections
+// and has an allowlist of its own.
 //
 // Connections are opened when needed, kept for a short while in case more
 // work follows, and closed after that. A login the server refuses is not

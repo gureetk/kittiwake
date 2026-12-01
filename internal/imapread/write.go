@@ -1,0 +1,279 @@
+package imapread
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"time"
+
+	"github.com/emersion/go-imap/v2"
+	"github.com/emersion/go-imap/v2/imapclient"
+
+	"github.com/gureetk/kittiwake/internal/imapconn"
+)
+
+// Writer changes the mailbox, over the reader's connections. It is the
+// one part of the package that does: everything on Reader leaves the
+// mailbox as it is. Each method opens the folder it works on with SELECT,
+// and a test holds each to the commands it needs.
+//
+// It never sends a bare EXPUNGE, which would remove every message marked
+// \Deleted in the folder, other clients' too. Where the server cannot
+// expunge by UID, messages are marked \Deleted and left: the index leaves
+// such messages out, so they are gone for JMAP clients, and the server
+// removes them when another client expunges.
+type Writer struct {
+	r *Reader
+}
+
+// NewWriter returns a Writer that uses r's connections.
+func NewWriter(r *Reader) *Writer { return &Writer{r: r} }
+
+// selectFolder opens a folder for changes. If validity is not zero and the
+// folder's UIDVALIDITY differs from it, it returns ErrRenumbered.
+func (c *conn) selectFolder(name string, validity uint32) (*imap.SelectData, error) {
+	var data *imap.SelectData
+	err := c.Do("opening a folder for changes", func() (err error) {
+		data, err = c.Client.Select(name, nil).Wait()
+		return err
+	})
+	if missing(err) {
+		return nil, ErrNoFolder
+	}
+	if err != nil {
+		return nil, err
+	}
+	if validity != 0 && data.UIDValidity != validity {
+		return nil, ErrRenumbered
+	}
+	return data, nil
+}
+
+func uidSet(uids []uint32) imap.UIDSet {
+	var set imap.UIDSet
+	for _, uid := range uids {
+		set.AddNum(imap.UID(uid))
+	}
+	return set
+}
+
+func imapFlags(flags []string) []imap.Flag {
+	out := make([]imap.Flag, len(flags))
+	for i, f := range flags {
+		out[i] = imap.Flag(f)
+	}
+	return out
+}
+
+// SetFlags adds and removes flags on messages in a folder. Flags neither
+// added nor removed stay as they are, so a change another client made in
+// the meantime is kept.
+func (w *Writer) SetFlags(ctx context.Context, folder string, validity uint32, uids []uint32, add, remove []string) error {
+	if len(uids) == 0 || len(add)+len(remove) == 0 {
+		return nil
+	}
+	return w.r.with(ctx, func(c *conn) error {
+		if _, err := c.selectFolder(folder, validity); err != nil {
+			return err
+		}
+		set := uidSet(uids)
+		for _, change := range []struct {
+			op    imap.StoreFlagsOp
+			flags []string
+		}{{imap.StoreFlagsAdd, add}, {imap.StoreFlagsDel, remove}} {
+			if len(change.flags) == 0 {
+				continue
+			}
+			err := c.Do("changing flags", func() error {
+				return c.Client.Store(set, &imap.StoreFlags{Op: change.op, Silent: true, Flags: imapFlags(change.flags)}, nil).Close()
+			})
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// Moved is where messages went: for each UID in the folder they left, the
+// UID in the folder they reached. It is nil when the server does not say
+// (it has neither MOVE nor UIDPLUS), and the folders have to be synced to
+// find out.
+type Moved map[uint32]uint32
+
+// Move moves messages to another folder: with MOVE where the server has
+// it, otherwise by copying them, marking the originals \Deleted and, where
+// the server can, expunging those by UID.
+func (w *Writer) Move(ctx context.Context, from string, validity uint32, uids []uint32, to string) (Moved, error) {
+	if len(uids) == 0 {
+		return Moved{}, nil
+	}
+	var moved Moved
+	err := w.r.with(ctx, func(c *conn) error {
+		if _, err := c.selectFolder(from, validity); err != nil {
+			return err
+		}
+		set := uidSet(uids)
+		if c.caps.Has(imap.CapMove) || c.caps.Has(imap.CapIMAP4rev2) {
+			var data *imapclient.MoveData
+			err := c.Do("moving messages", func() (err error) {
+				data, err = c.Client.Move(set, to).Wait()
+				return err
+			})
+			if err != nil {
+				return moveError(err)
+			}
+			moved = pairs(data.SourceUIDs, data.DestUIDs)
+			return nil
+		}
+		var data *imap.CopyData
+		err := c.Do("copying messages", func() (err error) {
+			data, err = c.Client.Copy(set, to).Wait()
+			return err
+		})
+		if err != nil {
+			return moveError(err)
+		}
+		moved = pairs(data.SourceUIDs, data.DestUIDs)
+		return c.remove(set)
+	})
+	return moved, err
+}
+
+// moveError turns a refusal into ErrNoFolder where the folder a message
+// was to go to is missing. Servers say so with TRYCREATE.
+func moveError(err error) error {
+	var refused *imapconn.ServerError
+	if errors.As(err, &refused) && refused.Code == imap.ResponseCodeTryCreate || missing(err) {
+		return fmt.Errorf("%w: %w", ErrNoFolder, err)
+	}
+	return err
+}
+
+// pairs matches the UIDs a COPYUID response gives, in order.
+func pairs(from, to imap.NumSet) Moved {
+	src, ok1 := from.(imap.UIDSet)
+	dst, ok2 := to.(imap.UIDSet)
+	if !ok1 || !ok2 {
+		return nil
+	}
+	a, aok := src.Nums()
+	b, bok := dst.Nums()
+	if !aok || !bok || len(a) != len(b) || len(a) == 0 {
+		return nil
+	}
+	out := make(Moved, len(a))
+	for i := range a {
+		out[uint32(a[i])] = uint32(b[i])
+	}
+	return out
+}
+
+// remove marks messages \Deleted in the selected folder and expunges them
+// by UID where the server can.
+func (c *conn) remove(set imap.UIDSet) error {
+	err := c.Do("marking messages deleted", func() error {
+		return c.Client.Store(set, &imap.StoreFlags{Op: imap.StoreFlagsAdd, Silent: true, Flags: []imap.Flag{imap.FlagDeleted}}, nil).Close()
+	})
+	if err != nil {
+		return err
+	}
+	if !c.caps.Has(imap.CapUIDPlus) && !c.caps.Has(imap.CapIMAP4rev2) {
+		return nil
+	}
+	return c.Do("expunging messages", func() error {
+		return c.Client.UIDExpunge(set).Close()
+	})
+}
+
+// Delete removes messages from a folder for good.
+func (w *Writer) Delete(ctx context.Context, folder string, validity uint32, uids []uint32) error {
+	if len(uids) == 0 {
+		return nil
+	}
+	return w.r.with(ctx, func(c *conn) error {
+		if _, err := c.selectFolder(folder, validity); err != nil {
+			return err
+		}
+		return c.remove(uidSet(uids))
+	})
+}
+
+// Appended is where Append put a message. UID is zero when the server
+// does not say (it lacks UIDPLUS), and the folder has to be synced to find
+// out.
+type Appended struct {
+	UIDValidity uint32
+	UID         uint32
+}
+
+// Append adds a message of size octets, read from body, to a folder, with
+// the flags and the received date given. A zero date leaves it to the
+// server.
+func (w *Writer) Append(ctx context.Context, folder string, flags []string, date time.Time, size int64, body io.Reader) (Appended, error) {
+	var out Appended
+	err := w.r.with(ctx, func(c *conn) error {
+		err := c.Do("adding a message", func() error {
+			cmd := c.Client.Append(folder, size, &imap.AppendOptions{Flags: imapFlags(flags), Time: date})
+			if _, err := io.Copy(cmd, io.LimitReader(body, size)); err != nil {
+				cmd.Close()
+				return err
+			}
+			if err := cmd.Close(); err != nil {
+				return err
+			}
+			data, err := cmd.Wait()
+			if err != nil {
+				return err
+			}
+			out = Appended{UIDValidity: data.UIDValidity, UID: uint32(data.UID)}
+			return nil
+		})
+		return moveError(err)
+	})
+	return out, err
+}
+
+// CreateFolder makes a folder.
+func (w *Writer) CreateFolder(ctx context.Context, name string) error {
+	return w.folderCommand(ctx, "making a folder", false, func(c *imapclient.Client) error {
+		return c.Create(name, nil).Wait()
+	})
+}
+
+// RenameFolder renames a folder, which also moves it in the hierarchy.
+func (w *Writer) RenameFolder(ctx context.Context, from, to string) error {
+	return w.folderCommand(ctx, "renaming a folder", true, func(c *imapclient.Client) error {
+		return c.Rename(from, to, nil).Wait()
+	})
+}
+
+// DeleteFolder deletes a folder and whatever is in it.
+func (w *Writer) DeleteFolder(ctx context.Context, name string) error {
+	return w.folderCommand(ctx, "deleting a folder", true, func(c *imapclient.Client) error {
+		return c.Delete(name).Wait()
+	})
+}
+
+// Subscribe subscribes to a folder, or with on false unsubscribes.
+func (w *Writer) Subscribe(ctx context.Context, name string, on bool) error {
+	return w.folderCommand(ctx, "subscribing to a folder", true, func(c *imapclient.Client) error {
+		if on {
+			return c.Subscribe(name).Wait()
+		}
+		return c.Unsubscribe(name).Wait()
+	})
+}
+
+// folderCommand runs a command on a folder. With existing, a refusal
+// that says the folder is missing becomes ErrNoFolder.
+func (w *Writer) folderCommand(ctx context.Context, action string, existing bool, fn func(*imapclient.Client) error) error {
+	return w.r.with(ctx, func(c *conn) error {
+		err := c.Do(action, func() error { return fn(c.Client) })
+		if existing {
+			return moveError(err)
+		}
+		return err
+	})
+}
