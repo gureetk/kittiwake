@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -199,6 +200,10 @@ func TestSealedColumnsAreNotInTheFile(t *testing.T) {
 	if err := a.SetSummary(ctx, id, []byte(`{"preview":"needle text"}`)); err != nil {
 		t.Fatal(err)
 	}
+	password, err := a.AddDevice(ctx, "phone")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := st.db.Exec("PRAGMA wal_checkpoint(FULL)"); err != nil {
 		t.Fatal(err)
 	}
@@ -214,7 +219,9 @@ func TestSealedColumnsAreNotInTheFile(t *testing.T) {
 		if len(data) == 0 {
 			continue
 		}
-		for _, needle := range []string{"needle", "Needle", "haystack"} {
+		needles := []string{"needle", "Needle", "haystack", strings.ReplaceAll(password, "-", "")}
+		needles = append(needles, strings.Split(password, "-")[:3]...)
+		for _, needle := range needles {
 			if regexp.MustCompile(needle).Match(data) {
 				t.Errorf("%s holds %q in the clear", filepath.Base(file), needle)
 			}
