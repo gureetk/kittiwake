@@ -287,8 +287,15 @@ func customHeader(h *gomail.Header, prop string, raw json.RawMessage) error {
 	if len(parts) > 1 {
 		form = parts[1]
 	}
-	if name == "" || len(parts) > 2 || form != "" && form != "asText" || strings.ContainsAny(name, " \t\r\n") {
+	if name == "" || len(parts) > 2 || form != "" && form != "asText" {
 		return badProperty(prop, "only header:Name and header:Name:asText can be set")
+	}
+	// What a field's name may be made of (RFC 5322, 2.2): printable ASCII
+	// without the colon, which cannot be in it here.
+	for i := 0; i < len(name); i++ {
+		if name[i] < '!' || name[i] > '~' {
+			return badProperty(prop, "the name of a header field is letters, digits and signs, without spaces")
+		}
 	}
 	switch strings.ToLower(name) {
 	case "content-type", "content-transfer-encoding", "mime-version":
@@ -306,16 +313,21 @@ func customHeader(h *gomail.Header, prop string, raw json.RawMessage) error {
 		return nil
 	}
 	// The raw form may fold, but every line break must be followed by
-	// white space, or it would start a field of its own.
+	// white space, or it would start a field of its own. The field is
+	// handed on unfolded, as one line: the message is folded again where
+	// it is written, and the line breaks are no part of the value.
+	var unfolded strings.Builder
 	for i := 0; i < len(value); i++ {
 		if value[i] == '\r' || value[i] == '\n' {
 			if !strings.HasPrefix(value[i:], "\r\n") || i+2 >= len(value) || (value[i+2] != ' ' && value[i+2] != '\t') {
 				return badProperty(prop, "a line break in a header field must be CRLF followed by white space")
 			}
 			i++
+			continue
 		}
+		unfolded.WriteByte(value[i])
 	}
-	h.Add(name, strings.TrimLeft(value, " "))
+	h.Add(name, strings.TrimLeft(unfolded.String(), " "))
 	return nil
 }
 

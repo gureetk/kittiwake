@@ -188,28 +188,16 @@ func quotaQuery(ctx context.Context, c *jmap.Call) (any, error) {
 	for i, q := range found {
 		ids[i] = q["id"].(string)
 	}
-	total := len(ids)
-	start := args.Position
-	if args.Anchor != nil {
-		i := slices.Index(ids, *args.Anchor)
-		if i < 0 {
-			return nil, &jmap.MethodError{Type: "anchorNotFound"}
-		}
-		start = i + args.AnchorOffset
-	} else if start < 0 {
-		start += total
-	}
-	start = max(0, min(start, total))
-	end := total
-	if args.Limit != nil {
-		end = min(total, start+*args.Limit)
+	start, shown, err := page(ids, args.Position, args.Anchor, args.AnchorOffset, args.Limit, 0)
+	if err != nil {
+		return nil, err
 	}
 	out := map[string]any{
 		"accountId": args.AccountID, "queryState": state, "canCalculateChanges": false,
-		"position": start, "ids": ids[start:end],
+		"position": start, "ids": shown,
 	}
 	if args.CalculateTotal {
-		out["total"] = total
+		out["total"] = len(ids)
 	}
 	return out, nil
 }
