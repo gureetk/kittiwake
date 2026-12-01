@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 )
@@ -52,8 +53,13 @@ func TestSubmissions(t *testing.T) {
 	if _, err := a.AddSubmission(ctx, Submission{Identity: "i1", Email: "e2", Thread: "t2"}); err != nil {
 		t.Fatal(err)
 	}
+	// The two that are left may have been sent within the same
+	// millisecond, so nothing is said of their order.
 	list, _ = a.Submissions(ctx)
-	if len(list) != 2 || list[0].ID != id {
+	has := func(id string) bool {
+		return slices.ContainsFunc(list, func(s Submission) bool { return s.ID == id })
+	}
+	if len(list) != 2 || !has(id) || has(old) {
 		t.Errorf("after pruning %+v", list)
 	}
 	ch, _ = a.Changes(ctx, TypeEmailSubmission, state, 0)

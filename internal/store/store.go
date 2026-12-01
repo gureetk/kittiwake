@@ -23,6 +23,7 @@ import (
 	"encoding/base32"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/url"
 	"os"
 	"strconv"
@@ -37,6 +38,9 @@ type Store struct {
 	db   *sql.DB
 	seal *sealer
 
+	// hold is a connection kept open for as long as the index is. See Open.
+	hold *sql.Conn
+
 	// generation is chosen when the file is made and starts every state
 	// string, so that a state from a file that has since been deleted and
 	// built again is never mistaken for one from this file.
@@ -49,9 +53,11 @@ type Store struct {
 	uploadLimit int64
 
 	// waiting holds, for each account, a channel that is closed at the
-	// account's next change. See Account.Changed.
+	// account's next change (see Account.Changed), and counts the counts
+	// of its mailboxes as last worked out (see countsIn).
 	mu      sync.Mutex
 	waiting map[int64]chan struct{}
+	counts  map[int64]counted
 }
 
 // ErrWrongKey is returned by Open when the index was made with another key.
@@ -65,38 +71,108 @@ var ErrTooNew = errors.New("the index was made by a newer version of Kittiwake")
 func Open(path string, key Key) (*Store, error) {
 	// SQLite makes a new file readable by everyone, short of a umask that
 	// says otherwise. The index is made here first so that it is not.
-	if f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600); err == nil {
-		f.Close()
-	} else if !errors.Is(err, os.ErrExist) {
+	if err := makePrivate(path); err != nil {
 		return nil, err
+	}
+	// The same goes for the two files SQLite keeps beside it: the log of
+	// what was written last, and the index to that log. SQLite uses the
+	// ones it finds, as they are, and ones left behind readable by a
+	// Kittiwake from before this was done are made private.
+	beside := []string{path + "-wal", path + "-shm"}
+	for _, name := range beside {
+		if err := makePrivate(name); err != nil {
+			return nil, err
+		}
+		if err := os.Chmod(name, 0o600); err != nil {
+			return nil, err
+		}
 	}
 
 	// The busy timeout lets a write wait for another one to finish instead
-	// of failing. WAL lets readers go on while a write is under way.
+	// of failing, and "immediate" has a write wait at its start, where it
+	// can, and not after it has read something a write ahead of it then
+	// changes. WAL lets readers go on while a write is under way, and the
+	// size limit gives back the room a large write took in the log.
 	// "secure_delete" overwrites what is deleted, so that removed rows do
 	// not linger in the file.
-	query := url.Values{"_pragma": {
-		"busy_timeout(10000)",
-		"journal_mode(wal)",
-		"foreign_keys(on)",
-		"synchronous(normal)",
-		"secure_delete(on)",
-	}}
+	query := url.Values{
+		"_txlock": {"immediate"},
+		"_pragma": {
+			"busy_timeout(10000)",
+			"journal_mode(wal)",
+			"journal_size_limit(67108864)",
+			"foreign_keys(on)",
+			"synchronous(normal)",
+			"secure_delete(on)",
+		},
+	}
 	dsn := (&url.URL{Scheme: "file", OmitHost: true, Path: path, RawQuery: query.Encode()}).String()
 	db, err := sql.Open("sqlite3", dsn)
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{db: db, seal: newSealer(key), tombstones: defaultTombstones, uploadLimit: MaxUploads, waiting: make(map[int64]chan struct{})}
-	if err := s.prepare(); err != nil {
+	s := &Store{db: db, seal: newSealer(key), tombstones: defaultTombstones, uploadLimit: MaxUploads, waiting: make(map[int64]chan struct{}), counts: make(map[int64]counted)}
+	if err := s.holdOpen(beside); err != nil {
 		db.Close()
+		return nil, err
+	}
+	if err := s.prepare(); err != nil {
+		s.Close()
 		return nil, err
 	}
 	return s, nil
 }
 
+// holdOpen keeps the two files beside the index from being made again.
+//
+// SQLite removes them when the last connection that has read the index
+// closes, and the next connection makes them again its own way. So one
+// connection reads the index now and is held open for as long as the index
+// is.
+//
+// A new index is the one case in which SQLite does not use the files it
+// finds: it removes the log as the first connection sets the index up, to
+// make it again at the first read. So the files are made once more in
+// between, for the read to find.
+func (s *Store) holdOpen(beside []string) error {
+	ctx := context.Background()
+	hold, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	for _, name := range beside {
+		if err := makePrivate(name); err != nil {
+			hold.Close()
+			return err
+		}
+	}
+	var tables int
+	if err := hold.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_schema").Scan(&tables); err != nil {
+		hold.Close()
+		return fmt.Errorf("reading the index: %w", err)
+	}
+	s.hold = hold
+	return nil
+}
+
+// makePrivate makes the file with the given name, for its owner alone, if
+// there is none.
+func makePrivate(name string) error {
+	f, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if errors.Is(err, fs.ErrExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return f.Close()
+}
+
 // Close closes the index.
-func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) Close() error {
+	s.hold.Close()
+	return s.db.Close()
+}
 
 // prepare brings the schema up to date and checks the key.
 func (s *Store) prepare() error {
@@ -108,6 +184,7 @@ func (s *Store) prepare() error {
 	if version > len(migrations) {
 		return ErrTooNew
 	}
+	existing := version > 0 && version < len(migrations)
 	for ; version < len(migrations); version++ {
 		err := s.write(ctx, func(tx *sql.Tx) error {
 			if _, err := tx.ExecContext(ctx, migrations[version]); err != nil {
@@ -126,6 +203,14 @@ func (s *Store) prepare() error {
 		if err != nil {
 			return fmt.Errorf("updating the index to version %d: %w", version+1, err)
 		}
+	}
+	if existing {
+		// A step that moves or drops what was kept leaves the room it took
+		// empty inside the file, and what is left spread thin. Packing the
+		// file again takes a moment and is done this once. The index is
+		// whole without it, so a failure, of which a full disk is the
+		// likely one, is let pass.
+		s.db.ExecContext(ctx, "VACUUM")
 	}
 
 	var check []byte

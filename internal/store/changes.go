@@ -207,11 +207,16 @@ type txn struct {
 	// mailbox itself because its counts are part of it. Each is recorded
 	// once, when the write is finished.
 	touched map[string]bool
+
+	// destroys holds the types an object of which was destroyed in this
+	// write, which are the only ones that can now have too many destroyed
+	// objects in the log.
+	destroys map[Type]bool
 }
 
 // begin starts a write, reading where the change log stands.
 func (a *Account) begin(ctx context.Context, tx *sql.Tx) (*txn, error) {
-	t := &txn{a: a, ctx: ctx, tx: tx, touched: make(map[string]bool)}
+	t := &txn{a: a, ctx: ctx, tx: tx, touched: make(map[string]bool), destroys: make(map[Type]bool)}
 	if err := tx.QueryRowContext(ctx, "SELECT seq FROM accounts WHERE account = ?", a.key).Scan(&t.seq); err != nil {
 		return nil, err
 	}
@@ -236,6 +241,7 @@ func (t *txn) record(typ Type, id string, what change) error {
 		_, err = t.tx.ExecContext(t.ctx,
 			"UPDATE changes SET changed = ?, destroyed = 1 WHERE account = ? AND type = ? AND id = ?",
 			t.seq, t.a.key, typ, id)
+		t.destroys[typ] = true
 	}
 	return err
 }
@@ -260,7 +266,7 @@ func (t *txn) finish() error {
 			}
 		}
 	}
-	for _, typ := range []Type{TypeMailbox, TypeEmail, TypeThread, TypeIdentity, TypeEmailSubmission} {
+	for typ := range t.destroys {
 		if err := t.prune(typ); err != nil {
 			return err
 		}
@@ -269,22 +275,26 @@ func (t *txn) finish() error {
 	return err
 }
 
+// The two statements of prune. Both name "destroyed = 1" outright, which
+// is what lets them use the index over destroyed objects instead of reading
+// the whole log.
+const (
+	pruneFind   = "SELECT changed FROM changes WHERE account = ? AND type = ? AND destroyed = 1 ORDER BY changed DESC LIMIT 1 OFFSET ?"
+	pruneForget = "DELETE FROM changes WHERE account = ? AND type = ? AND destroyed = 1 AND changed <= ?"
+)
+
 // prune forgets destroyed objects of type typ beyond the number the store
 // keeps, oldest first, and moves the horizon past them.
 func (t *txn) prune(typ Type) error {
 	var cut sql.NullInt64
-	err := t.tx.QueryRowContext(t.ctx,
-		"SELECT changed FROM changes WHERE account = ? AND type = ? AND destroyed = 1 ORDER BY changed DESC LIMIT 1 OFFSET ?",
-		t.a.key, typ, t.a.st.tombstones).Scan(&cut)
+	err := t.tx.QueryRowContext(t.ctx, pruneFind, t.a.key, typ, t.a.st.tombstones).Scan(&cut)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if _, err := t.tx.ExecContext(t.ctx,
-		"DELETE FROM changes WHERE account = ? AND type = ? AND destroyed = 1 AND changed <= ?",
-		t.a.key, typ, cut.Int64); err != nil {
+	if _, err := t.tx.ExecContext(t.ctx, pruneForget, t.a.key, typ, cut.Int64); err != nil {
 		return err
 	}
 	_, err = t.tx.ExecContext(t.ctx,

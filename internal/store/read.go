@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"maps"
 	"strings"
 	"time"
 )
@@ -55,12 +56,24 @@ type Counts struct {
 	Emails, Unread, Threads, UnreadThreads int
 }
 
-// Mailboxes returns every mailbox, the count for each that has any
-// messages, and the state for mailboxes, all as of one moment.
-func (a *Account) Mailboxes(ctx context.Context) ([]Mailbox, map[string]Counts, string, error) {
+// Mailboxes returns every mailbox.
+func (a *Account) Mailboxes(ctx context.Context) ([]Mailbox, error) {
+	var list []Mailbox
+	err := a.st.read(ctx, func(tx *sql.Tx) (err error) {
+		list, err = a.mailboxesIn(ctx, tx)
+		return err
+	})
+	return list, err
+}
+
+// MailboxCounts returns every mailbox, the counts for each that has any
+// messages, and the state for mailboxes, all as of one moment. Counting
+// looks at every message, so this is for what JMAP shows of a mailbox;
+// everything else asks Mailboxes.
+func (a *Account) MailboxCounts(ctx context.Context) ([]Mailbox, map[string]Counts, string, error) {
 	var (
 		list   []Mailbox
-		counts = make(map[string]Counts)
+		counts map[string]Counts
 		state  string
 	)
 	err := a.st.read(ctx, func(tx *sql.Tx) error {
@@ -68,7 +81,7 @@ func (a *Account) Mailboxes(ctx context.Context) ([]Mailbox, map[string]Counts, 
 		if list, err = a.mailboxesIn(ctx, tx); err != nil {
 			return err
 		}
-		if err := a.countsIn(ctx, tx, counts); err != nil {
+		if counts, err = a.countsIn(ctx, tx); err != nil {
 			return err
 		}
 		state, err = a.stateIn(ctx, tx, TypeMailbox)
@@ -107,51 +120,67 @@ func (a *Account) mailboxesIn(ctx context.Context, tx *sql.Tx) ([]Mailbox, error
 	return list, rows.Err()
 }
 
-func (a *Account) countsIn(ctx context.Context, tx *sql.Tx, counts map[string]Counts) error {
-	unread := int(FlagSeen | FlagDraft)
-	rows, err := tx.QueryContext(ctx,
-		`SELECT mailbox, count(*), sum(flags & ? = 0), count(DISTINCT thread)
-		 FROM emails WHERE account = ? GROUP BY mailbox`, unread, a.key)
+// countsQuery counts what is in each mailbox of account ?1, where a
+// message with none of the flags ?2 is unread. It makes one row for each
+// thread in each mailbox, in the order of an index that holds all it asks
+// for, and from those one for each mailbox. A thread is unread when any
+// message of it is, in whichever mailbox.
+const countsQuery = `
+SELECT mailbox, sum(emails), sum(unread), count(*),
+       sum(thread IN (SELECT thread FROM emails WHERE account = ?1 AND flags & ?2 = 0))
+FROM (SELECT mailbox, thread, count(*) AS emails, sum(flags & ?2 = 0) AS unread
+      FROM emails WHERE account = ?1 GROUP BY mailbox, thread)
+GROUP BY mailbox`
+
+// counted is the counts of an account's mailboxes as they were at one
+// position in its change log.
+type counted struct {
+	seq    int64
+	counts map[string]Counts
+}
+
+// countsIn returns the counts as tx sees them. They are worked out once
+// for each position the change log reaches, since several clients ask after
+// every change and every one of them is given the same answer: nothing that
+// counts changes without the log moving on.
+func (a *Account) countsIn(ctx context.Context, tx *sql.Tx) (map[string]Counts, error) {
+	var seq int64
+	if err := tx.QueryRowContext(ctx, "SELECT seq FROM accounts WHERE account = ?", a.key).Scan(&seq); err != nil {
+		return nil, err
+	}
+	a.st.mu.Lock()
+	kept, ok := a.st.counts[a.key]
+	a.st.mu.Unlock()
+	if ok && kept.seq == seq {
+		return maps.Clone(kept.counts), nil
+	}
+
+	rows, err := tx.QueryContext(ctx, countsQuery, a.key, int(FlagSeen|FlagDraft))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer rows.Close()
+	counts := make(map[string]Counts)
 	for rows.Next() {
 		var (
 			id string
 			c  Counts
 		)
-		if err := rows.Scan(&id, &c.Emails, &c.Unread, &c.Threads); err != nil {
-			return err
+		if err := rows.Scan(&id, &c.Emails, &c.Unread, &c.Threads, &c.UnreadThreads); err != nil {
+			return nil, err
 		}
 		counts[id] = c
 	}
 	if err := rows.Err(); err != nil {
-		return err
+		return nil, err
 	}
-	rows.Close()
 
-	rows, err = tx.QueryContext(ctx,
-		`SELECT mailbox, count(DISTINCT thread) FROM emails
-		 WHERE account = ? AND thread IN (SELECT thread FROM emails WHERE account = ? AND flags & ? = 0)
-		 GROUP BY mailbox`, a.key, a.key, unread)
-	if err != nil {
-		return err
+	a.st.mu.Lock()
+	if kept, ok := a.st.counts[a.key]; !ok || kept.seq < seq {
+		a.st.counts[a.key] = counted{seq: seq, counts: counts}
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var (
-			id string
-			n  int
-		)
-		if err := rows.Scan(&id, &n); err != nil {
-			return err
-		}
-		c := counts[id]
-		c.UnreadThreads = n
-		counts[id] = c
-	}
-	return rows.Err()
+	a.st.mu.Unlock()
+	return maps.Clone(counts), nil
 }
 
 // Email is a message as the index knows it.
@@ -202,8 +231,9 @@ func (a *Account) emailsIn(ctx context.Context, tx *sql.Tx, ids []string) ([]Ema
 		return nil, nil
 	}
 	rows, err := tx.QueryContext(ctx,
-		`SELECT id, mailbox, thread, uid, received, sent, size, flags, keywords, header, summary
-		 FROM emails WHERE account = ? AND id IN (SELECT value FROM json_each(?))`, a.key, jsonList(ids))
+		`SELECT e.id, e.mailbox, e.thread, e.uid, e.received, e.sent, e.size, e.flags, e.keywords, c.header, c.summary
+		 FROM emails e JOIN email_content c ON c.account = e.account AND c.id = e.id
+		 WHERE e.account = ? AND e.id IN (SELECT value FROM json_each(?))`, a.key, jsonList(ids))
 	if err != nil {
 		return nil, err
 	}
@@ -226,11 +256,11 @@ func (a *Account) emailsIn(ctx context.Context, tx *sql.Tx, ids []string) ([]Ema
 			e.Sent = time.Unix(sent.Int64, 0).UTC()
 		}
 		e.Keywords = splitKeywords(keywords)
-		if e.Header, err = a.st.seal.open(header, a.sealContext("emails.header", e.ID)); err != nil {
+		if e.Header, err = a.st.seal.open(header, a.sealContext(sealedHeader, e.ID)); err != nil {
 			return nil, err
 		}
 		if summary != nil {
-			if e.Summary, err = a.st.seal.open(summary, a.sealContext("emails.summary", e.ID)); err != nil {
+			if e.Summary, err = a.st.seal.open(summary, a.sealContext(sealedSummary, e.ID)); err != nil {
 				return nil, err
 			}
 		}
@@ -280,10 +310,18 @@ func (a *Account) Threads(ctx context.Context, ids []string) (map[string][]strin
 // changes, so this is not a change to the message. A message that no longer
 // exists is ignored.
 func (a *Account) SetSummary(ctx context.Context, id string, summary []byte) error {
-	sealed := a.st.seal.seal(summary, a.sealContext("emails.summary", id))
-	_, err := a.st.db.ExecContext(ctx, "UPDATE emails SET summary = ? WHERE account = ? AND id = ?", sealed, a.key, id)
+	sealed := a.st.seal.seal(summary, a.sealContext(sealedSummary, id))
+	_, err := a.st.db.ExecContext(ctx, "UPDATE email_content SET summary = ? WHERE account = ? AND id = ?", sealed, a.key, id)
 	return err
 }
+
+// The names a message's header and summary are sealed under. They say
+// "emails" because that is the table the two were first kept in, and a
+// value sealed under one name does not open under another.
+const (
+	sealedHeader  = "emails.header"
+	sealedSummary = "emails.summary"
+)
 
 // Indexed is what a folder sync needs to know about a message in the
 // index.

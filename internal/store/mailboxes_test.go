@@ -66,7 +66,7 @@ func TestSetSubscribed(t *testing.T) {
 	if err := a.SetSubscribed(ctx, id, false); err != nil {
 		t.Fatal(err)
 	}
-	boxes, _, _, _ := a.Mailboxes(ctx)
+	boxes, _ := a.Mailboxes(ctx)
 	for _, b := range boxes {
 		if b.ID == id && b.Subscribed {
 			t.Error("still subscribed")

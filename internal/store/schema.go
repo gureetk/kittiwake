@@ -174,4 +174,29 @@ CREATE TABLE submissions (
     PRIMARY KEY (account, id)
 ) WITHOUT ROWID;
 `,
+
+	// 7: the kept header and the body summary move out of emails into a
+	// table of their own. They are most of what is kept of a message, and
+	// with them in the row every count and every listing of a folder had to
+	// walk past all of them. The values are moved as they are, still sealed
+	// to the names they were sealed under. An index that holds all the
+	// counts of a mailbox need. And an index over the destroyed objects in
+	// the change log, which is all that forgetting the oldest of them needs
+	// to look through.
+	`
+CREATE TABLE email_content (
+    account INTEGER NOT NULL,
+    id      TEXT NOT NULL,  -- the message
+    header  BLOB NOT NULL,  -- sealed: the header fields the index keeps
+    summary BLOB,           -- sealed: what was worked out from the body, if anything yet
+    PRIMARY KEY (account, id),
+    FOREIGN KEY (account, id) REFERENCES emails(account, id) ON DELETE CASCADE
+);
+INSERT INTO email_content (account, id, header, summary) SELECT account, id, header, summary FROM emails;
+ALTER TABLE emails DROP COLUMN header;
+ALTER TABLE emails DROP COLUMN summary;
+
+CREATE INDEX emails_for_counts ON emails(account, mailbox, thread, flags);
+CREATE INDEX changes_destroyed ON changes(account, type, changed) WHERE destroyed = 1;
+`,
 }

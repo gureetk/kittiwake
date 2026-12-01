@@ -1,0 +1,121 @@
+package store
+
+import (
+	"context"
+	"crypto/rand"
+	"fmt"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+// BenchmarkAtSize times what clients and syncs ask of the index all day,
+// against an index the size of a well-used mailbox. The tests work with a
+// handful of messages, where everything is fast; this is where it shows
+// that something reads more than it should. Run it with
+//
+//	go test -run '^$' -bench AtSize ./internal/store/
+func BenchmarkAtSize(b *testing.B) {
+	const (
+		messages = 20000
+		folders  = 10
+		batch    = 500
+	)
+	st, err := Open(filepath.Join(b.TempDir(), "index.db"), NewKey())
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	a, err := st.Account(ctx, "personal")
+	if err != nil {
+		b.Fatal(err)
+	}
+	name := func(i int) string {
+		if i%folders < 4 { // four messages in ten are in the inbox
+			return "INBOX"
+		}
+		return fmt.Sprintf("Folder%d", i%folders)
+	}
+	list := []FolderInfo{{Name: "INBOX", Role: "inbox", Selectable: true}}
+	for i := 4; i < folders; i++ {
+		list = append(list, FolderInfo{Name: name(i), Selectable: true})
+	}
+	if err := a.Apply(ctx, &Batch{Folders: list}); err != nil {
+		b.Fatal(err)
+	}
+	header := make([]byte, 1500) // about what is kept of a message
+	uid := make(map[string]uint32)
+	for done := 0; done < messages; done += batch {
+		added := make(map[string][]NewEmail)
+		for i := done; i < done+batch; i++ {
+			rand.Read(header)
+			folder := name(i)
+			uid[folder]++
+			e := NewEmail{
+				UID: uid[folder], Received: t0.Add(time.Duration(i) * time.Minute), Size: int64(2000 + i%5000),
+				Flags: Flags(i % 4), MessageID: fmt.Sprintf("<%d@example.org>", i), Header: header,
+			}
+			if i%3 != 0 { // conversations of three
+				e.References = []string{fmt.Sprintf("<%d@example.org>", i-i%3)}
+			}
+			added[folder] = append(added[folder], e)
+		}
+		var syncs []FolderSync
+		for folder, list := range added {
+			syncs = append(syncs, FolderSync{Name: folder, UIDValidity: 1, SyncedUID: uid[folder], Added: list})
+		}
+		if err := a.Apply(ctx, &Batch{Syncs: syncs}); err != nil {
+			b.Fatal(err)
+		}
+	}
+	boxes, err := a.Mailboxes(ctx)
+	if err != nil {
+		b.Fatal(err)
+	}
+	var inbox string
+	for _, m := range boxes {
+		if m.Role == "inbox" {
+			inbox = m.ID
+		}
+	}
+	ids, _, err := a.Query(ctx, Query{Filter: Condition{InMailbox: inbox}})
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	run := func(what string, fn func(i int) error) {
+		b.Run(what, func(b *testing.B) {
+			for i := 0; b.Loop(); i++ {
+				if err := fn(i); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+	run("Mailboxes", func(int) error { _, err := a.Mailboxes(ctx); return err })
+	run("MailboxCounts", func(int) error { _, _, _, err := a.MailboxCounts(ctx); return err })
+	run("MailboxCountsAfterAChange", func(int) error {
+		st.mu.Lock()
+		clear(st.counts)
+		st.mu.Unlock()
+		_, _, _, err := a.MailboxCounts(ctx)
+		return err
+	})
+	run("QueryInbox", func(int) error {
+		_, _, err := a.Query(ctx, Query{Filter: Condition{InMailbox: inbox}, CollapseThreads: true})
+		return err
+	})
+	run("Emails50", func(i int) error {
+		from := i * 50 % (len(ids) - 50)
+		_, _, err := a.Emails(ctx, ids[from:from+50])
+		return err
+	})
+	run("Folder", func(int) error { _, _, err := a.Folder(ctx, "INBOX"); return err })
+	run("RecordFlags", func(i int) error {
+		return a.Record(ctx, &Written{Flags: []WrittenFlags{{ID: ids[i%len(ids)], Flags: Flags(i % 16)}}})
+	})
+	run("SyncWithNothingNew", func(int) error {
+		return a.Apply(ctx, &Batch{Syncs: []FolderSync{{Name: "INBOX", UIDValidity: 1, SyncedUID: uid["INBOX"]}}})
+	})
+}
