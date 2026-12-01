@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -87,27 +88,16 @@ var ErrUnsupportedFilter = errors.New("unsupported filter")
 // latest change to either. It is a position in the same log, so it can be
 // given to Changes for messages and for threads alike.
 func (a *Account) Query(ctx context.Context, q Query) ([]string, string, error) {
-	where := queryBuilder{account: a.key}
-	if q.Filter != nil {
-		if err := where.add(q.Filter); err != nil {
-			return nil, "", err
-		}
-	} else {
-		where.sql.WriteString("1")
-	}
-	order, err := orderBy(q.Sort)
+	sel, err := a.selectFor(q)
 	if err != nil {
 		return nil, "", err
 	}
-
 	var (
 		ids   []string
 		state string
 	)
 	err = a.st.read(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx,
-			"SELECT id, thread FROM emails WHERE account = ? AND ("+where.sql.String()+") ORDER BY "+order,
-			append([]any{a.key}, where.args...)...)
+		rows, err := tx.QueryContext(ctx, sel.query, sel.args...)
 		if err != nil {
 			return err
 		}
@@ -129,17 +119,8 @@ func (a *Account) Query(ctx context.Context, q Query) ([]string, string, error) 
 		if err := rows.Err(); err != nil {
 			return err
 		}
-		// One lookup for each type: the latest of one type is the end of
-		// an index, the latest of two is a walk through both.
-		var latest int64
-		if err := tx.QueryRowContext(ctx,
-			`SELECT max((SELECT coalesce(max(changed), 0) FROM changes WHERE account = ?1 AND type = ?2),
-			            (SELECT coalesce(max(changed), 0) FROM changes WHERE account = ?1 AND type = ?3))`,
-			a.key, TypeEmail, TypeThread).Scan(&latest); err != nil {
-			return err
-		}
-		state = a.st.state(latest)
-		return nil
+		state, err = a.queryState(ctx, tx)
+		return err
 	})
 	if err != nil {
 		return nil, "", err
@@ -148,6 +129,203 @@ func (a *Account) Query(ctx context.Context, q Query) ([]string, string, error) 
 		ids = []string{}
 	}
 	return ids, state, nil
+}
+
+// Window is a stretch of what a query returns.
+type Window struct {
+	// Position is where IDs start among all the results: the position
+	// asked for, or the number of results if that is fewer.
+	Position int
+	IDs      []string
+
+	// Total is the number of results, if it was asked for, and -1 if not.
+	Total int
+}
+
+// QueryWindow returns what Query would, cut down to at most limit ids from
+// position on, with the number of results if total is set. It reads only
+// as far into the results as the window reaches, and counts them only when
+// asked to, which for the first page of a large mailbox is most of the
+// work spared.
+func (a *Account) QueryWindow(ctx context.Context, q Query, position, limit int, total bool) (Window, string, error) {
+	if position < 0 || limit < 0 {
+		return Window{}, "", fmt.Errorf("query window from %d for %d", position, limit)
+	}
+	sel, err := a.selectFor(q)
+	if err != nil {
+		return Window{}, "", err
+	}
+	var (
+		ids   []string
+		n     = -1 // the number of results, if known
+		state string
+	)
+	err = a.st.read(ctx, func(tx *sql.Tx) error {
+		var err error
+		if q.CollapseThreads {
+			ids, n, err = collapsedWindow(ctx, tx, sel, position, limit)
+		} else {
+			ids, err = window(ctx, tx, sel, position, limit)
+		}
+		if err != nil {
+			return err
+		}
+		// The window starts at position if the results reach that far, and
+		// at their end if not. Unless their number is known, it takes
+		// counting to tell, except from the start, when there are ids in
+		// the window, or when threads were collapsed: their rows were read
+		// until past position or to the end.
+		reached := position == 0 || len(ids) > 0 || q.CollapseThreads
+		if n < 0 && (total || !reached) {
+			if n, err = sel.count(ctx, tx, q.CollapseThreads); err != nil {
+				return err
+			}
+		}
+		state, err = a.queryState(ctx, tx)
+		return err
+	})
+	if err != nil {
+		return Window{}, "", err
+	}
+	w := Window{Position: position, IDs: ids, Total: -1}
+	if n >= 0 {
+		w.Position = min(position, n)
+	}
+	if total {
+		w.Total = n
+	}
+	if w.IDs == nil {
+		w.IDs = []string{}
+	}
+	return w, state, nil
+}
+
+// window reads one stretch of the results, letting SQLite skip what comes
+// before it and stop at its end.
+func window(ctx context.Context, tx *sql.Tx, sel selection, position, limit int) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, sel.windowQuery(), append(slices.Clip(sel.args), limit, position)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// collapsedWindow reads the results in order, keeping the first message of
+// each thread, until the window holds limit of them. Which of a thread's
+// messages comes first is only known by reading in order from the start,
+// so what comes before the window is read too. If the results run out
+// first, it returns their number, which is then known; if not, -1.
+func collapsedWindow(ctx context.Context, tx *sql.Tx, sel selection, position, limit int) ([]string, int, error) {
+	rows, err := tx.QueryContext(ctx, sel.query, sel.args...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	var ids []string
+	seen := make(map[string]bool)
+	// Neither number is added to the other: a client may send any
+	// position.
+	for len(seen) < position || len(ids) < limit {
+		if !rows.Next() {
+			if err := rows.Err(); err != nil {
+				return nil, 0, err
+			}
+			return ids, len(seen), nil
+		}
+		var id, thread string
+		if err := rows.Scan(&id, &thread); err != nil {
+			return nil, 0, err
+		}
+		if seen[thread] {
+			continue
+		}
+		if len(seen) >= position {
+			ids = append(ids, id)
+		}
+		seen[thread] = true
+	}
+	return ids, -1, rows.Err()
+}
+
+// selection is the statement that lists the results of a query, in order,
+// with its parameters.
+type selection struct {
+	where string // the condition on the emails of the account
+	order string
+	args  []any
+	query string // SELECT id, thread FROM ... ORDER BY ...
+}
+
+func (a *Account) selectFor(q Query) (selection, error) {
+	where := queryBuilder{account: a.key}
+	if q.Filter != nil {
+		if err := where.add(q.Filter); err != nil {
+			return selection{}, err
+		}
+	} else {
+		where.sql.WriteString("1")
+	}
+	order, err := orderBy(q.Sort)
+	if err != nil {
+		return selection{}, err
+	}
+	s := selection{
+		where: "account = ? AND (" + where.sql.String() + ")",
+		order: order,
+		args:  append([]any{a.key}, where.args...),
+	}
+	s.query = "SELECT id, thread FROM emails WHERE " + s.where + " ORDER BY " + s.order
+	return s, nil
+}
+
+// windowQuery is the statement for a stretch of the results, without
+// threads collapsed, taking its limit and offset as the two parameters
+// after those of the selection. It asks for the id alone, which the index
+// of a folder by date holds, so that the rows it passes over on the way to
+// the offset are not looked up in the table.
+func (s selection) windowQuery() string {
+	return "SELECT id FROM emails WHERE " + s.where + " ORDER BY " + s.order + " LIMIT ? OFFSET ?"
+}
+
+// count returns the number of results: of messages, or of threads when
+// they are collapsed, since each thread that has a message among them
+// gives exactly one.
+func (s selection) count(ctx context.Context, tx *sql.Tx, threads bool) (int, error) {
+	var n int
+	err := tx.QueryRowContext(ctx, s.countQuery(threads), s.args...).Scan(&n)
+	return n, err
+}
+
+func (s selection) countQuery(threads bool) string {
+	what := "count(*)"
+	if threads {
+		what = "count(DISTINCT thread)"
+	}
+	return "SELECT " + what + " FROM emails WHERE " + s.where
+}
+
+// queryState is the state of every query, read in the transaction that
+// read its results.
+func (a *Account) queryState(ctx context.Context, tx *sql.Tx) (string, error) {
+	// One lookup for each type: the latest of one type is the end of an
+	// index, the latest of two is a walk through both.
+	var latest int64
+	if err := tx.QueryRowContext(ctx,
+		`SELECT max((SELECT coalesce(max(changed), 0) FROM changes WHERE account = ?1 AND type = ?2),
+		            (SELECT coalesce(max(changed), 0) FROM changes WHERE account = ?1 AND type = ?3))`,
+		a.key, TypeEmail, TypeThread).Scan(&latest); err != nil {
+		return "", err
+	}
+	return a.st.state(latest), nil
 }
 
 func orderBy(sorts []Sort) (string, error) {

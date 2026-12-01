@@ -9,6 +9,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/ncruces/go-sqlite3"
 )
 
 // columns returns the names of a table's columns.
@@ -279,6 +282,116 @@ func TestTheBusyStatementsUseTheirIndexes(t *testing.T) {
 		if strings.Contains(got, "SCAN changes") || strings.Contains(got, "SCAN emails") {
 			t.Errorf("%s reads a whole table:\n%s", c.what, got)
 		}
+	}
+}
+
+// The first page of a mailbox, newest first, which every client asks for
+// all day, is read from the index of a folder by date, and needs no sort
+// of the whole folder before its first rows come. SQLite sorts only the
+// messages received in the same second among themselves, which the index
+// holds in the opposite order by id. Without threads, the index alone has
+// all the page needs. Counting reads an index and not the table.
+func TestTheInboxQueryUsesItsIndex(t *testing.T) {
+	st, a := open(t)
+	for _, collapse := range []bool{false, true} {
+		sel, err := a.selectFor(Query{Filter: Condition{InMailbox: "m1"}, CollapseThreads: collapse})
+		if err != nil {
+			t.Fatal(err)
+		}
+		query, args, index := sel.query, sel.args, "USING INDEX emails_by_received (account=? AND mailbox=?)"
+		if !collapse {
+			query, args, index = sel.windowQuery(), append(args, 50, 0), "USING COVERING INDEX emails_by_received (account=? AND mailbox=?)"
+		}
+		got := plan(t, st, query, args...)
+		if !strings.Contains(got, index) {
+			t.Errorf("collapsed %v: the page is not read from emails_by_received:\n%s", collapse, got)
+		}
+		if strings.Contains(got, "SCAN") || strings.Contains(got, "TEMP B-TREE FOR ORDER BY") {
+			t.Errorf("collapsed %v: the page reads or sorts the whole folder:\n%s", collapse, got)
+		}
+		got = plan(t, st, sel.countQuery(collapse), sel.args...)
+		if got != "SEARCH emails USING COVERING INDEX emails_for_counts (account=? AND mailbox=?)" {
+			t.Errorf("collapsed %v: counting does not read emails_for_counts alone:\n%s", collapse, got)
+		}
+	}
+}
+
+// What the plan promises, SQLite does: the first page of a large folder
+// takes a small part of the steps that listing the whole folder takes,
+// collapsed into threads or not.
+func TestTheFirstPageOfTheInboxStopsEarly(t *testing.T) {
+	st, a := open(t)
+	ctx := context.Background()
+	const n, page = 1500, 50
+	var added []NewEmail
+	for i := range n {
+		e := newEmail(uint32(i+1), fmt.Sprintf("<%d@example.org>", i))
+		e.Received = t0.Add(time.Duration(i/2) * time.Minute) // two at a time
+		if i%3 != 0 {
+			e.References = []string{fmt.Sprintf("<%d@example.org>", i-i%3)}
+		}
+		added = append(added, e)
+	}
+	apply(t, a, &Batch{Folders: inbox(), Syncs: []FolderSync{{Name: "INBOX", UIDValidity: 1, SyncedUID: n, Added: added}}})
+
+	var vm, full int
+	traceReads(t, st, sqlite3.TRACE_PROFILE, func(stmt *sqlite3.Stmt, _ string) {
+		vm += stmt.Status(sqlite3.STMTSTATUS_VM_STEP, false)
+		full += stmt.Status(sqlite3.STMTSTATUS_FULLSCAN_STEP, false)
+	})
+	steps := func(read func() error) (int, int) {
+		t.Helper()
+		vm, full = 0, 0
+		if err := read(); err != nil {
+			t.Fatal(err)
+		}
+		return vm, full
+	}
+	for _, collapse := range []bool{false, true} {
+		q := Query{Filter: Condition{InMailbox: mailboxIDs(t, a)["INBOX"]}, CollapseThreads: collapse}
+		all, _ := steps(func() error { _, _, err := a.Query(ctx, q); return err })
+		paged, scanned := steps(func() error {
+			w, _, err := a.QueryWindow(ctx, q, 0, page, false)
+			if err == nil && len(w.IDs) != page {
+				err = fmt.Errorf("%d ids", len(w.IDs))
+			}
+			return err
+		})
+		if all == 0 {
+			t.Fatal("the trace saw no statement")
+		}
+		if scanned != 0 {
+			t.Errorf("collapsed %v: %d steps of a full scan", collapse, scanned)
+		}
+		if paged*4 > all {
+			t.Errorf("collapsed %v: the first page took %d steps, the whole folder %d", collapse, paged, all)
+		}
+	}
+}
+
+// traceReads has SQLite report to fn each statement that reads the index,
+// as the trace event mask says, with its text. The pool keeps one
+// connection open for as long as the index is; it is left room for one
+// more, through which every read then goes, and the trace is set on that.
+func traceReads(t *testing.T, st *Store, mask sqlite3.TraceEvent, fn func(stmt *sqlite3.Stmt, sql string)) {
+	t.Helper()
+	ctx := context.Background()
+	st.db.SetMaxOpenConns(2)
+	c, err := st.db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	err = c.Raw(func(dc any) error {
+		return dc.(interface{ Raw() *sqlite3.Conn }).Raw().Trace(mask, func(_ sqlite3.TraceEvent, arg1, _ any) error {
+			if stmt, ok := arg1.(*sqlite3.Stmt); ok {
+				fn(stmt, stmt.SQL())
+			}
+			return nil
+		})
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }
 
