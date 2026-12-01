@@ -490,3 +490,73 @@ func TestJMAPPush(t *testing.T) {
 		}
 	}
 }
+
+// What an app asks for is not read over the connection the index is kept
+// in step over: an app that takes its time, over a download say, holds the
+// connection it reads over for as long, and must not hold up the syncing.
+func TestAppsDoNotReadOverTheSyncersConnection(t *testing.T) {
+	srv := imaptest.NewServer(t)
+	srv.DeliverMessage("INBOX", "From: Alice <alice@example.org>\r\nSubject: Hello there\r\nMessage-ID: <1@example.org>\r\n\r\nHi.\r\n")
+	testOnly.tlsConfig = srv.TLSConfig()
+	t.Cleanup(func() { testOnly.tlsConfig = nil })
+	config, _ := jmapConfig(t, srv)
+	if code, _, errs := runCommand(t, "-config", config, "key", "generate"); code != 0 {
+		t.Fatal(errs)
+	}
+	_, password, _ := runCommand(t, "-config", config, "device", "add", "test", "phone")
+	password = strings.TrimSpace(password)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var stderr lockedBuffer
+	exit := make(chan int, 1)
+	go func() { exit <- run(ctx, []string{"-config", config, "-log-level", "debug"}, io.Discard, &stderr) }()
+	var addr string
+	waitFor(t, &stderr, "the JMAP server to start", func(log string) bool {
+		m := regexp.MustCompile(`msg="jmap on" listen=(\S+)`).FindStringSubmatch(log)
+		if m != nil {
+			addr = m[1]
+		}
+		return m != nil
+	})
+	// From here until new mail comes, or a minute has gone, nothing is
+	// synced, and the connection it was done over is kept, unused.
+	waitFor(t, &stderr, "the first sweep", func(log string) bool { return strings.Contains(log, `msg="index brought up to date"`) })
+	before := srv.Connections()
+
+	do := func(method, path, body string) map[string]any {
+		t.Helper()
+		req, _ := http.NewRequest(method, "http://"+addr+path, strings.NewReader(body))
+		req.SetBasicAuth(imaptest.Username, password)
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var out map[string]any
+		json.NewDecoder(res.Body).Decode(&out)
+		return out
+	}
+	var account string
+	for id := range do("GET", "/.well-known/jmap", "")["accounts"].(map[string]any) {
+		account = id
+	}
+	// The text of a message is not in the index: it is read from the mail
+	// server when an app asks for it.
+	out := do("POST", "/jmap/api", `{"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"],"methodCalls":[
+		["Email/query",{"accountId":"`+account+`"},"q"],
+		["Email/get",{"accountId":"`+account+`","#ids":{"resultOf":"q","name":"Email/query","path":"/ids"},"properties":["bodyValues"],"fetchAllBodyValues":true},"g"]]}`)
+	if b, _ := json.Marshal(out["methodResponses"]); !strings.Contains(string(b), `"value":"Hi.`) {
+		t.Fatalf("Email/get: %s", b)
+	}
+	if got := srv.Connections() - before; got != 1 {
+		t.Errorf("reading for an app opened %d connections to the mail server, want 1 of its own", got)
+	}
+
+	cancel()
+	select {
+	case <-exit:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the program did not stop")
+	}
+}
