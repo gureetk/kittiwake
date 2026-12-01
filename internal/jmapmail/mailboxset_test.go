@@ -2,6 +2,7 @@ package jmapmail
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/emersion/go-imap/v2"
@@ -149,6 +150,48 @@ func TestMailboxSetHasChild(t *testing.T) {
 	out = f.mailboxSet(map[string]any{"destroy": []string{parent}})
 	if setErr(out, "notDestroyed", parent)["type"] != "mailboxHasChild" {
 		t.Errorf("destroying a parent: %v", out)
+	}
+}
+
+// The index can be behind the mail server, and deleting a folder deletes
+// what is in it. A mailbox that looks empty is therefore only destroyed if
+// the server agrees that it is.
+func TestMailboxSetDestroyAsksTheServer(t *testing.T) {
+	f := newWritableFixture(t, imap.CapUIDPlus)
+	f.imap.CreateFolder("Late")
+	f.imap.CreateFolder("Binned")
+	binned := f.imap.Deliver("Binned")
+	f.imap.SetFlags("Binned", binned, imap.FlagDeleted)
+	f.sweep()
+	late, bin := f.mailbox("Late"), f.mailbox("Binned")
+
+	// Mail arrives that the index has not seen.
+	f.imap.Deliver("Late")
+	if got := f.mailboxObject(late); got["totalEmails"] != float64(0) {
+		t.Fatalf("the index already has the message: %v", got)
+	}
+	out := f.mailboxSet(map[string]any{"destroy": []string{late}})
+	if setErr(out, "notDestroyed", late)["type"] != "mailboxHasEmail" {
+		t.Fatalf("destroying a mailbox with mail the index has not seen: %v", out)
+	}
+	if !hasFolder(f.serverFolders(), "Late") {
+		t.Fatal("the folder was deleted, and the message in it")
+	}
+	if !slices.Contains(f.changedFolders(), "Late") {
+		t.Errorf("no sync of the folder was asked for: %v", f.changedFolders())
+	}
+
+	// With the client's say-so it goes, mail and all.
+	out = f.mailboxSet(map[string]any{"destroy": []string{late}, "onDestroyRemoveEmails": true})
+	if asJSON(out["destroyed"]) != `["`+late+`"]` || hasFolder(f.serverFolders(), "Late") {
+		t.Errorf("destroying it with its mail: %v", out)
+	}
+
+	// A message marked deleted is in no client's list, and does not keep
+	// its folder.
+	out = f.mailboxSet(map[string]any{"destroy": []string{bin}})
+	if asJSON(out["destroyed"]) != `["`+bin+`"]` || hasFolder(f.serverFolders(), "Binned") {
+		t.Errorf("destroying a mailbox that holds only a message marked deleted: %v", out)
 	}
 }
 

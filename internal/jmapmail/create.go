@@ -16,6 +16,7 @@ import (
 	"github.com/emersion/go-message"
 	gomail "github.com/emersion/go-message/mail"
 
+	"github.com/gureetk/kittiwake/internal/imapread"
 	"github.com/gureetk/kittiwake/internal/store"
 )
 
@@ -529,6 +530,15 @@ func addMessage(ctx context.Context, src *Source, box store.Mailbox, kw map[stri
 	}
 	slices.Sort(flags)
 	added, err := src.Writer.Append(ctx, box.Name, flags, received, data)
+	if errors.Is(err, imapread.ErrNoFolder) {
+		if src.Changed != nil {
+			src.Changed(box.Name)
+		}
+		return nil, invalidProperty("mailboxIds", "the mailbox is no longer on the mail server"), nil
+	}
+	if serr := refused(err, "take the message"); serr != nil {
+		return nil, serr, nil
+	}
 	if err != nil {
 		return nil, nil, err
 	}

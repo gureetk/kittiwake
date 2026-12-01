@@ -63,6 +63,7 @@ type Server struct {
 	muted    bool
 	details  detailMode
 	noCopyID bool // leave COPYUID and APPENDUID out of answers
+	refused  map[string]imap.ResponseCode
 
 	// folders lists the folders, with what the in-memory mailbox cannot
 	// say about them itself. See session.List.
@@ -386,6 +387,41 @@ func (s *Server) HideCopyUIDs(hide bool) {
 	s.mu.Unlock()
 }
 
+// Refuse makes the server answer NO, with the given response code, to a
+// command that changes the mailbox: APPEND, COPY, MOVE, STORE, CREATE,
+// RENAME, DELETE or SUBSCRIBE. An empty code makes it carry the command
+// out again.
+func (s *Server) Refuse(command string, code imap.ResponseCode) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.refused == nil {
+		s.refused = make(map[string]imap.ResponseCode)
+	}
+	if code == "" {
+		delete(s.refused, command)
+	} else {
+		s.refused[command] = code
+	}
+}
+
+// refusal returns the answer to a command the server has been told to
+// refuse, or nil.
+func (s *Server) refusal(command string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if code, ok := s.refused[command]; ok {
+		return &imap.Error{Type: imap.StatusResponseTypeNo, Code: code, Text: "refused: " + refusalText}
+	}
+	return nil
+}
+
+// refusalText is in every refusal Refuse asks for, so that a test can tell
+// where the server's own words end up.
+const refusalText = "the server's own words"
+
+// RefusalText returns the text in every refusal that Refuse asks for.
+func RefusalText() string { return refusalText }
+
 // DropConnections cuts every open connection without a goodbye.
 func (s *Server) DropConnections() {
 	s.mu.Lock()
@@ -523,7 +559,24 @@ func (sess *session) Login(username, password string) error {
 	return nil
 }
 
+func (sess *session) Store(w *imapserver.FetchWriter, numSet imap.NumSet, flags *imap.StoreFlags, options *imap.StoreOptions) error {
+	if err := sess.srv.refusal("STORE"); err != nil {
+		return err
+	}
+	return sess.UserSession.Store(w, numSet, flags, options)
+}
+
+func (sess *session) Move(w *imapserver.MoveWriter, numSet imap.NumSet, dest string) error {
+	if err := sess.srv.refusal("MOVE"); err != nil {
+		return err
+	}
+	return sess.UserSession.Move(w, numSet, dest)
+}
+
 func (sess *session) Copy(numSet imap.NumSet, dest string) (*imap.CopyData, error) {
+	if err := sess.srv.refusal("COPY"); err != nil {
+		return nil, err
+	}
 	data, err := sess.UserSession.Copy(numSet, dest)
 	sess.srv.mu.Lock()
 	hide := sess.srv.noCopyID
@@ -535,6 +588,10 @@ func (sess *session) Copy(numSet imap.NumSet, dest string) (*imap.CopyData, erro
 }
 
 func (sess *session) Append(mailbox string, r imap.LiteralReader, options *imap.AppendOptions) (*imap.AppendData, error) {
+	if err := sess.srv.refusal("APPEND"); err != nil {
+		io.Copy(io.Discard, r)
+		return nil, err
+	}
 	data, err := sess.UserSession.Append(mailbox, r, options)
 	sess.srv.mu.Lock()
 	hide := sess.srv.noCopyID
@@ -626,6 +683,9 @@ func (sess *session) List(w *imapserver.ListWriter, ref string, patterns []strin
 }
 
 func (sess *session) Create(name string, options *imap.CreateOptions) error {
+	if err := sess.srv.refusal("CREATE"); err != nil {
+		return err
+	}
 	if err := sess.UserSession.Create(name, options); err != nil {
 		return err
 	}
@@ -634,6 +694,9 @@ func (sess *session) Create(name string, options *imap.CreateOptions) error {
 }
 
 func (sess *session) Delete(name string) error {
+	if err := sess.srv.refusal("DELETE"); err != nil {
+		return err
+	}
 	if err := sess.UserSession.Delete(name); err != nil {
 		return err
 	}
@@ -642,10 +705,16 @@ func (sess *session) Delete(name string) error {
 }
 
 func (sess *session) Rename(oldName, newName string, options *imap.RenameOptions) error {
+	if err := sess.srv.refusal("RENAME"); err != nil {
+		return err
+	}
 	return sess.srv.rename(oldName, newName)
 }
 
 func (sess *session) Subscribe(name string) error {
+	if err := sess.srv.refusal("SUBSCRIBE"); err != nil {
+		return err
+	}
 	if err := sess.UserSession.Subscribe(name); err != nil {
 		return err
 	}
