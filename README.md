@@ -8,7 +8,7 @@
 <p align="center">An IMAP to JMAP bridge with push, no Google required.</p>
 
 > [!WARNING]
-> Kittiwake is in early development. So far it can watch a mailbox, log the mail that arrives, send wake signals to a mail app and post notifications to ntfy. JMAP is still to come. This README describes what is being built, and the [roadmap](#roadmap) shows what exists.
+> Kittiwake is in early development. So far it can watch a mailbox, log the mail that arrives, send wake signals to a mail app, post notifications to ntfy, and serve the mailbox read-only to a JMAP app, with push. Changing and sending mail over JMAP are still to come. This README describes what is being built, and the [roadmap](#roadmap) shows what exists.
 
 ## What it is
 
@@ -70,7 +70,7 @@ Wake and Notify need only the first two parts, and open no listening port.
 - [x] **2. Wake mode.** Push sender with a host allowlist; wake signals.
 - [x] **3. Notify mode.** ntfy notifications with three levels of detail.
 - [x] **4. JMAP: read.** Session, folders, message lists and bodies, attachments.
-- [ ] **5. JMAP: sync and push.** Incremental changes, encrypted push subscriptions, EventSource.
+- [x] **5. JMAP: sync and push.** Incremental changes, encrypted push subscriptions, EventSource.
 - [ ] **6. JMAP: write.** Flags, moves, deletes, drafts, folder management.
 - [ ] **7. JMAP: send.** Submission through the provider's SMTP, identities, Sent copies.
 - [ ] **8. Extras and hardening.** Provider-dependent features and a conformance test run.
@@ -201,7 +201,9 @@ A few more things to know:
 
 ### JMAP mode
 
-JMAP mode serves the mailbox to a JMAP mail app, such as [Sterna Mail](https://zff.dev/emon/sterna-mail) with a JMAP account. For now the app can read: folders, message lists, search, messages with their attachments, and threads, and it can ask for what has changed since it last looked instead of reading everything again. New mail, deletions and changes of flags in a watched folder show up within seconds; changes elsewhere within a minute, or for flags in folders that are not watched, within a quarter of an hour. Push to the app, and marking, moving, deleting and sending, come in the next steps of the roadmap.
+JMAP mode serves the mailbox to a JMAP mail app, such as [Sterna Mail](https://zff.dev/emon/sterna-mail) with a JMAP account. For now the app can read: folders, message lists, search, messages with their attachments, and threads, and it can ask for what has changed since it last looked instead of reading everything again. New mail, deletions and changes of flags in a watched folder show up within seconds; changes elsewhere within a minute, or for flags in folders that are not watched, within a quarter of an hour. Marking, moving, deleting and sending come in the next steps of the roadmap.
+
+The app hears of changes by push, so it can stay closed: it subscribes through its UnifiedPush distributor, and Kittiwake posts an encrypted message there each time something it asked about changes. An app that keeps a connection open can use the event source instead, which needs no push server.
 
 JMAP mode listens for plain HTTP on your network. It needs a reverse proxy in front that serves TLS, because JMAP apps refuse a server without it.
 
@@ -221,11 +223,14 @@ JMAP mode listens for plain HTTP on your network. It needs a reverse proxy in fr
    It is printed once and not kept, only a hash of it. Each device gets its own, and `device remove personal phone` takes one away without touching the others or the mailbox. `device list personal` shows them.
 4. Point the proxy at the `listen` address and start Kittiwake. On the first start it reads the whole mailbox into the index, which takes a while for a large one.
 5. In the app, add a JMAP account with the proxy's address as the server, the mailbox address as the username, and the device password.
+6. For push, list the push server the app's distributor uses in `[push] allowed_hosts`, ntfy for instance. An app can only subscribe through a push server listed there.
 
 - The index holds which message is where, its header fields and a summary of its structure, never the messages themselves. Folder names, header fields and the summaries are encrypted with the key. A copy of the index file, in a backup for instance, gives none of them away, but the key is on the same machine, so this does not protect against someone who controls it.
 - The index can be deleted at any time while Kittiwake is stopped. It is built again from the mailbox, and apps then start over with it.
 - Keep the key file private (`chmod 600`). Without it the index cannot be read; delete the index and make a new key if it is lost.
 - Kittiwake never changes the mailbox in this mode yet: folders are opened read-only and reading a message leaves it unread.
+- Push messages are encrypted to keys the app makes, so the push server cannot read them, and they only carry the new state of what changed: no subject, no sender. An app that offers no keys is refused, unless `allow_plaintext_push` is on.
+- A push subscription belongs to the device that made it and is removed with the device. It lasts 30 days at most; apps renew theirs.
 
 ## Configuration
 
@@ -277,12 +282,13 @@ Configuration is a single TOML file. [`kittiwake.example.toml`](kittiwake.exampl
 | `index` | The index file, with a relative path treated like `password_file`. It is made if it does not exist |
 | `index_key_file` | A file holding the index key alone on one line, made with `kittiwake key generate` |
 | `index_key_env` | The name of an environment variable holding the key, as an alternative to `index_key_file`. `kittiwake key generate` then prints a new key |
+| `allow_plaintext_push` | Set to `true` to accept push subscriptions from apps that give no encryption keys. Their push messages then pass the push server unencrypted. Defaults to `false` |
 
 `[push]` governs every push message Kittiwake sends.
 
 | Setting | Meaning |
 | --- | --- |
-| `allowed_hosts` | The hosts Kittiwake may post to, each as a name or address with an optional port, which is 443 if left out. Anything else is refused, and so is anything that is not HTTPS. Redirects are never followed |
+| `allowed_hosts` | The hosts Kittiwake may post to, each as a name or address with an optional port, which is 443 if left out. Anything else is refused, and so is anything that is not HTTPS. Redirects are never followed. In JMAP mode, apps can only subscribe to push through a host listed here |
 
 Secrets are read from files or environment variables, never written in the config itself. A setting Kittiwake does not recognise is an error, so a typing mistake cannot pass unnoticed.
 

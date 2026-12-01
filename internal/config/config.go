@@ -55,6 +55,12 @@ type JMAP struct {
 	// variable. Exactly one of them must be set.
 	IndexKeyFile string `toml:"index_key_file"`
 	IndexKeyEnv  string `toml:"index_key_env"`
+
+	// AllowPlaintextPush lets a client subscribe to push without giving
+	// encryption keys, and get its push messages unencrypted. Off, such a
+	// subscription is refused. The messages say only that something
+	// changed, but the push servers they pass through can read them.
+	AllowPlaintextPush bool `toml:"allow_plaintext_push"`
 }
 
 // AccountJMAP configures JMAP for an account.
@@ -545,6 +551,20 @@ func readSecretFile(path string) (string, error) {
 // Warnings lists settings that work but deserve a second look.
 func (c *Config) Warnings() []string {
 	var warnings []string
+	if c.JMAP != nil {
+		served := false
+		for _, acct := range c.Accounts {
+			served = served || acct.JMAPEnabled()
+		}
+		if served && len(c.Push.AllowedHosts) == 0 {
+			warnings = append(warnings,
+				"jmap: [push] allowed_hosts is empty, so apps cannot subscribe to push; add the push server the apps use")
+		}
+		if c.JMAP.AllowPlaintextPush {
+			warnings = append(warnings,
+				"jmap: allow_plaintext_push is on, so push messages to apps that give no keys are sent unencrypted")
+		}
+	}
 	if runtime.GOOS == "windows" {
 		return warnings // file modes there say nothing about who can read a file
 	}

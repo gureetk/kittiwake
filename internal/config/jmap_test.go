@@ -95,3 +95,44 @@ func TestJMAPFilesNextToTheConfiguration(t *testing.T) {
 		}
 	}
 }
+
+func TestJMAPPushWarnings(t *testing.T) {
+	served := jmapSection + valid + "  [account.jmap]\n"
+	cfg, err := Parse([]byte(served))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.JMAP.AllowPlaintextPush {
+		t.Error("plain push messages allowed by default")
+	}
+	if w := cfg.Warnings(); len(w) != 1 || !strings.Contains(w[0], "allowed_hosts") {
+		t.Errorf("no allowed hosts: %q", w)
+	}
+
+	allowed := "[push]\nallowed_hosts = [\"ntfy.example.org\"]\n" + served
+	if cfg, err = Parse([]byte(allowed)); err != nil {
+		t.Fatal(err)
+	}
+	if w := cfg.Warnings(); len(w) != 0 {
+		t.Errorf("warnings %q", w)
+	}
+
+	plain := strings.Replace(allowed, "[jmap]\n", "[jmap]\nallow_plaintext_push = true\n", 1)
+	if cfg, err = Parse([]byte(plain)); err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.JMAP.AllowPlaintextPush {
+		t.Error("allow_plaintext_push not read")
+	}
+	if w := cfg.Warnings(); len(w) != 1 || !strings.Contains(w[0], "unencrypted") {
+		t.Errorf("plain push messages: %q", w)
+	}
+
+	// With JMAP switched off for every account, there is nothing to warn of.
+	if cfg, err = Parse([]byte(jmapSection + valid + "  [account.jmap]\n  enabled = false\n")); err != nil {
+		t.Fatal(err)
+	}
+	if w := cfg.Warnings(); len(w) != 0 {
+		t.Errorf("JMAP off: %q", w)
+	}
+}
