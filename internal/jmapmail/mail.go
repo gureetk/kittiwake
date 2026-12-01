@@ -46,6 +46,10 @@ func Register(s *jmap.Server) {
 	s.Register("Email/get", jmap.CapMail, func(ctx context.Context, c *jmap.Call) (any, error) { return emailGet(ctx, c, limits) })
 	s.Register("Thread/get", jmap.CapMail, func(ctx context.Context, c *jmap.Call) (any, error) { return threadGet(ctx, c, limits) })
 	s.Register("Identity/get", CapSubmission, identityGet)
+	s.Register("Mailbox/changes", jmap.CapMail, changes(store.TypeMailbox, true))
+	s.Register("Email/changes", jmap.CapMail, changes(store.TypeEmail, false))
+	s.Register("Thread/changes", jmap.CapMail, changes(store.TypeThread, false))
+	s.Register("Email/queryChanges", jmap.CapMail, emailQueryChanges)
 	s.Handle("GET /jmap/download/{account}/{blob}/{name}", download)
 }
 

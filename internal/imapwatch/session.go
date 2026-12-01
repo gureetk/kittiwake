@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"mime"
 	"slices"
@@ -30,8 +31,14 @@ type session struct {
 	client *imapclient.Client // c.Client
 
 	// grew is signalled when the server reports that the folder holds more
-	// messages than before.
-	grew chan struct{}
+	// messages than before, and changed when it reports a deletion or a
+	// change of flags.
+	grew    chan struct{}
+	changed chan struct{}
+
+	// pending is a change taken from changed that has not been reported
+	// yet. Only the watcher's goroutine touches it.
+	pending bool
 
 	mu       sync.Mutex
 	messages uint32 // the folder's message count as the server last gave it
@@ -45,7 +52,7 @@ func (w *Watcher) session(ctx context.Context) (uptime time.Duration, err error)
 		return 0, persistent(fmt.Errorf("reading the password: %w", err))
 	}
 
-	s := &session{w: w, grew: make(chan struct{}, 1)}
+	s := &session{w: w, grew: make(chan struct{}, 1), changed: make(chan struct{}, 1)}
 	c, err := imapconn.Dial(ctx, imapconn.Options{
 		Addr:           w.opts.Addr,
 		DialTimeout:    w.dialTimeout,
@@ -53,6 +60,7 @@ func (w *Watcher) session(ctx context.Context) (uptime time.Duration, err error)
 		Handler: &imapclient.UnilateralDataHandler{
 			Mailbox: s.onMailbox,
 			Expunge: s.onExpunge,
+			Fetch:   s.onFetch,
 		},
 		WordDecoder: &mime.WordDecoder{CharsetReader: charsetReader},
 		TLSConfig:   w.opts.TLSConfig,
@@ -171,6 +179,9 @@ func (s *session) watch(ctx context.Context) error {
 		// that the server never announced.
 		if err := s.report(); err != nil {
 			return err
+		}
+		if s.takeChange() {
+			s.w.emit(Changed, nil, nil)
 		}
 		if err := s.idle(ctx); err != nil {
 			return err
@@ -352,6 +363,9 @@ func (s *session) idle(ctx context.Context) error {
 	select {
 	case <-s.grew:
 		return nil // reported while the last command was running
+	case <-s.changed:
+		s.pending = true
+		return nil
 	default:
 	}
 
@@ -368,6 +382,8 @@ func (s *session) idle(ctx context.Context) error {
 	defer refresh.Stop()
 	select {
 	case <-s.grew:
+	case <-s.changed:
+		s.pending = true
 	case <-refresh.C:
 	case <-ctx.Done():
 	case <-s.client.Closed():
@@ -407,7 +423,54 @@ func (s *session) onExpunge(uint32) {
 		s.messages--
 	}
 	s.mu.Unlock()
+	s.change()
 }
+
+// onFetch runs when the server volunteers data about a message, which
+// during IDLE means its flags changed. The data is read to the end, as the
+// client library requires, and nothing of it is kept.
+func (s *session) onFetch(msg *imapclient.FetchMessageData) {
+	flags := false
+	for item := msg.Next(); item != nil; item = msg.Next() {
+		if _, ok := item.(imapclient.FetchItemDataFlags); ok {
+			flags = true
+		}
+		if lit, ok := item.(imapclient.FetchItemDataBodySection); ok && lit.Literal != nil {
+			_, _ = io.Copy(io.Discard, lit.Literal) // a broken connection shows elsewhere
+		}
+	}
+	if flags {
+		s.change()
+	}
+}
+
+// change notes a deletion or a change of flags, if anyone asked to hear of
+// them.
+func (s *session) change() {
+	if !s.w.opts.Changes {
+		return
+	}
+	select {
+	case s.changed <- struct{}{}:
+	default:
+	}
+}
+
+// takeChange reports whether a change is waiting to be reported, and
+// clears it.
+func (s *session) takeChange() bool {
+	select {
+	case <-s.changed:
+		s.pending = true
+	default:
+	}
+	p := s.pending
+	s.pending = false
+	return p
+}
+
+// do runs one exchange with the server under the time limit.
+func (s *session) do(action string, fn func() error) error { return s.c.Do(action, fn) }
 
 func (s *session) signal() {
 	select {
@@ -424,6 +487,3 @@ func capList(caps imap.CapSet) string {
 	slices.Sort(names)
 	return strings.Join(names, " ")
 }
-
-// do runs one exchange with the server under the time limit.
-func (s *session) do(action string, fn func() error) error { return s.c.Do(action, fn) }

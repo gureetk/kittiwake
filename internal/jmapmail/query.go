@@ -77,24 +77,10 @@ func emailQuery(ctx context.Context, c *jmap.Call) (any, error) {
 		return nil, &jmap.MethodError{Type: "invalidArguments", Description: "limit is negative"}
 	}
 
-	q := store.Query{CollapseThreads: args.CollapseThreads}
-	for _, s := range args.Sort {
-		if s.Property != "receivedAt" && s.Property != "sentAt" && s.Property != "size" {
-			return nil, &jmap.MethodError{Type: "unsupportedSort", Description: "messages can be sorted by receivedAt, sentAt and size"}
-		}
-		asc := true // the default, as RFC 8620 says
-		if s.IsAscending != nil {
-			asc = *s.IsAscending
-		}
-		q.Sort = append(q.Sort, store.Sort{Property: s.Property, Ascending: asc})
+	q, err := buildQuery(ctx, src, args.Filter, args.Sort, args.CollapseThreads)
+	if err != nil {
+		return nil, err
 	}
-	if len(args.Filter) > 0 && string(args.Filter) != "null" {
-		f := &filterer{ctx: ctx, src: src}
-		if q.Filter, err = f.filter(args.Filter, 0); err != nil {
-			return nil, err
-		}
-	}
-
 	ids, state, err := src.Index.Query(ctx, q)
 	if err != nil {
 		return nil, err
@@ -120,7 +106,7 @@ func emailQuery(ctx context.Context, c *jmap.Call) (any, error) {
 	out := map[string]any{
 		"accountId":           args.AccountID,
 		"queryState":          state,
-		"canCalculateChanges": false,
+		"canCalculateChanges": true,
 		"position":            start,
 		"ids":                 ids[start:end],
 	}
@@ -131,6 +117,30 @@ func emailQuery(ctx context.Context, c *jmap.Call) (any, error) {
 		out["limit"] = maxQueryLimit
 	}
 	return out, nil
+}
+
+// buildQuery turns the filter and sort of Email/query or queryChanges into
+// a query of the index.
+func buildQuery(ctx context.Context, src *Source, filter json.RawMessage, sorts []sortArg, collapse bool) (store.Query, error) {
+	q := store.Query{CollapseThreads: collapse}
+	for _, s := range sorts {
+		if s.Property != "receivedAt" && s.Property != "sentAt" && s.Property != "size" {
+			return q, &jmap.MethodError{Type: "unsupportedSort", Description: "messages can be sorted by receivedAt, sentAt and size"}
+		}
+		asc := true // the default, as RFC 8620 says
+		if s.IsAscending != nil {
+			asc = *s.IsAscending
+		}
+		q.Sort = append(q.Sort, store.Sort{Property: s.Property, Ascending: asc})
+	}
+	if len(filter) > 0 && string(filter) != "null" {
+		f := &filterer{ctx: ctx, src: src}
+		var err error
+		if q.Filter, err = f.filter(filter, 0); err != nil {
+			return q, err
+		}
+	}
+	return q, nil
 }
 
 // filterer turns a JMAP filter into one for the index, asking the mail

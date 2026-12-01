@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/emersion/go-imap/v2"
+
 	"github.com/gureetk/kittiwake/internal/imaptest"
 )
 
@@ -182,8 +184,22 @@ func TestJMAPMode(t *testing.T) {
 	}
 	waitFor(t, &stderr, "the first message to be indexed", func(string) bool { return strings.Contains(subjects(), "Hello there") })
 
-	srv.DeliverMessage("INBOX", "From: Bob <bob@example.org>\r\nSubject: Second one\r\nMessage-ID: <2@example.org>\r\n\r\nHi.\r\n")
+	second := srv.DeliverMessage("INBOX", "From: Bob <bob@example.org>\r\nSubject: Second one\r\nMessage-ID: <2@example.org>\r\n\r\nHi.\r\n")
 	waitFor(t, &stderr, "new mail to reach the index", func(string) bool { return strings.Contains(subjects(), "Second one") })
+
+	// A flag set elsewhere does not show in the folder's status, so only
+	// the watcher hearing of it brings it in before the next full sweep,
+	// which is a quarter of an hour away.
+	srv.SetFlags("INBOX", second, imap.FlagFlagged)
+	waitFor(t, &stderr, "a flag change to reach the index", func(string) bool {
+		out := api(`[["Email/query",{"accountId":"` + account + `","filter":{"hasKeyword":"$flagged"}},"q"]]`)
+		r, _ := out["methodResponses"].([]any)
+		if len(r) != 1 || r[0].([]any)[0] != "Email/query" {
+			return false
+		}
+		ids, _ := r[0].([]any)[1].(map[string]any)["ids"].([]any)
+		return len(ids) == 1
+	})
 
 	cancel()
 	if code := <-exit; code != 0 {

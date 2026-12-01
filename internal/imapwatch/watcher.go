@@ -57,6 +57,11 @@ const (
 	// may have come in unnoticed, so whoever depends on the watcher should
 	// look for itself.
 	Resync
+
+	// Changed reports that the server announced a deletion or a change of
+	// flags in the folder. It carries no UIDs: whoever cares has to look.
+	// It is only reported when Options.Changes asks for it.
+	Changed
 )
 
 // Event reports a change in a watched folder.
@@ -139,6 +144,11 @@ type Options struct {
 	// OnEvent is called with each event, on the watcher's own goroutine.
 	// The folder is not checked again until it returns.
 	OnEvent func(Event)
+
+	// Changes asks for Changed events, for whoever keeps an index of the
+	// folder. Without it a deletion or a change of flags goes unreported,
+	// as before.
+	Changes bool
 
 	// Details is the largest number of messages arriving together that the
 	// watcher describes in Event.Messages. A larger batch is reported by
