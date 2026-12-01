@@ -132,23 +132,20 @@ func TestFiltersNestSixteenDeepAndNoFurther(t *testing.T) {
 func TestFiltersThatCannotBeReadAreRefused(t *testing.T) {
 	f, _, _ := newFilterFixture(t)
 	for _, tc := range []struct {
-		filter        any
-		want, snippet string
+		filter any
+		want   string
 	}{
-		{[]any{}, "invalidArguments", "invalidArguments"},
-		{map[string]any{"operator": "AND"}, "invalidArguments", "invalidArguments"},
-		{map[string]any{"operator": 1, "conditions": []any{}}, "invalidArguments", "invalidArguments"},
-		{map[string]any{"operator": "AND", "conditions": []any{"role"}}, "invalidArguments", "invalidArguments"},
-		// A snippet takes its terms from under any operator.
-		{map[string]any{"operator": "XOR", "conditions": []any{}}, "unsupportedFilter", ""},
+		{[]any{}, "invalidArguments"},
+		{map[string]any{"operator": "AND"}, "invalidArguments"},
+		{map[string]any{"operator": 1, "conditions": []any{}}, "invalidArguments"},
+		{map[string]any{"operator": "AND", "conditions": []any{"role"}}, "invalidArguments"},
+		{map[string]any{"operator": "XOR", "conditions": []any{}}, "unsupportedFilter"},
+		// The operator is looked at before what is under it.
+		{map[string]any{"operator": "XOR", "conditions": []any{"role"}}, "unsupportedFilter"},
 	} {
-		for _, method := range []string{"Mailbox/query", "Quota/query", "EmailSubmission/query", "SearchSnippet/get"} {
-			want := tc.want
-			if method == "SearchSnippet/get" {
-				want = tc.snippet
-			}
-			if name, out := f.filtered(method, tc.filter); errorType(name, out) != want {
-				t.Errorf("%s %s: %s %v, want %s", method, asJSON(tc.filter), name, out, want)
+		for _, method := range []string{"Mailbox/query", "Quota/query", "EmailSubmission/query", "Email/query", "SearchSnippet/get"} {
+			if name, out := f.filtered(method, tc.filter); errorType(name, out) != tc.want {
+				t.Errorf("%s %s: %s %v, want %s", method, asJSON(tc.filter), name, out, tc.want)
 			}
 		}
 	}

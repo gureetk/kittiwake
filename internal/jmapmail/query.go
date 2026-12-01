@@ -204,24 +204,13 @@ type filterer struct {
 const maxFilterDepth = 16
 
 func (f *filterer) filter(raw json.RawMessage, depth int) (store.Filter, error) {
-	if depth > maxFilterDepth {
-		return nil, unsupportedFilter("the filter nests too deeply")
+	op, _, err := filterNode(raw, depth)
+	if err != nil {
+		return nil, err
 	}
-	var probe map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &probe); err != nil {
-		return nil, &jmap.MethodError{Type: "invalidArguments", Description: "a filter is an object"}
-	}
-	if op, ok := probe["operator"]; ok {
-		var operator string
-		var conditions []json.RawMessage
-		if json.Unmarshal(op, &operator) != nil || json.Unmarshal(probe["conditions"], &conditions) != nil {
-			return nil, &jmap.MethodError{Type: "invalidArguments", Description: "an operator needs conditions"}
-		}
-		if operator != "AND" && operator != "OR" && operator != "NOT" {
-			return nil, unsupportedFilter("unknown operator " + operator)
-		}
-		out := store.Operator{Op: operator}
-		for _, c := range conditions {
+	if op != nil {
+		out := store.Operator{Op: op.operator}
+		for _, c := range op.conditions {
 			sub, err := f.filter(c, depth+1)
 			if err != nil {
 				return nil, err
