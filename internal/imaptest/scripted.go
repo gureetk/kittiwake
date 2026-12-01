@@ -3,7 +3,9 @@ package imaptest
 import (
 	"bufio"
 	"crypto/tls"
+	"io"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -108,6 +110,30 @@ func (c *Conn) Send(lines ...string) {
 // Close cuts the connection without a goodbye. Serve returns once it
 // notices.
 func (c *Conn) Close() { c.conn.Close() }
+
+// LiteralSize returns the size of the literal that a command's arguments
+// announce at their end, as in "INBOX {310}", and false if they announce
+// none. The client sends the literal once it is told to go on, and ends the
+// command with a line break after it.
+func LiteralSize(args string) (int, bool) {
+	open := strings.LastIndexByte(args, '{')
+	if open < 0 || !strings.HasSuffix(args, "}") {
+		return 0, false
+	}
+	n, err := strconv.Atoi(strings.TrimSuffix(args[open+1:len(args)-1], "+"))
+	return n, err == nil && n >= 0
+}
+
+// Continue tells the client to go on and send the literal it announced.
+func (c *Conn) Continue() { c.Send("+ go ahead") }
+
+// Discard reads up to n bytes of what the client sends next, such as a
+// literal, and throws them away. It returns how many arrived, which is
+// fewer if the client went away.
+func (c *Conn) Discard(n int) int {
+	got, _ := io.CopyN(io.Discard, c.r, int64(n))
+	return int(got)
+}
 
 // Command reads the next command. The name is in upper case, with "UID"
 // commands as "UID SEARCH" and the like, and the line that ends IDLE as

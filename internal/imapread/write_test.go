@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,7 +15,7 @@ import (
 )
 
 // writeCommands are the commands the writer may send besides the reader's.
-var writeCommands = []string{"SELECT", "UID STORE", "UID MOVE", "UID COPY", "UID EXPUNGE", "APPEND", "CREATE", "RENAME", "DELETE", "SUBSCRIBE", "UNSUBSCRIBE"}
+var writeCommands = []string{"NOOP", "SELECT", "UID STORE", "UID MOVE", "UID COPY", "UID EXPUNGE", "APPEND", "CREATE", "RENAME", "DELETE", "SUBSCRIBE", "UNSUBSCRIBE"}
 
 // checkCommands fails the test for any command outside the reader's and
 // the writer's lists. A bare EXPUNGE above all: it would remove every
@@ -197,7 +198,7 @@ func TestAppend(t *testing.T) {
 	w := NewWriter(r)
 	ctx := context.Background()
 	date := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
-	got, err := w.Append(ctx, "Drafts", []string{`\Draft`, `\Seen`}, date, int64(len(multipart)), strings.NewReader(multipart))
+	got, err := w.Append(ctx, "Drafts", []string{`\Draft`, `\Seen`}, date, []byte(multipart))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,10 +212,191 @@ func TestAppend(t *testing.T) {
 	if err != nil || len(h) != 1 || !h[0].Received.Equal(date) || h[0].Size != int64(len(multipart)) {
 		t.Errorf("headers %+v, %v", h, err)
 	}
-	if _, err := w.Append(ctx, "Nowhere", nil, time.Time{}, 3, strings.NewReader("x\r\n")); !errors.Is(err, ErrNoFolder) {
+	if _, err := w.Append(ctx, "Nowhere", nil, time.Time{}, []byte("x\r\n")); !errors.Is(err, ErrNoFolder) {
 		t.Errorf("to a missing folder: %v", err)
 	}
 	checkCommands(t, srv)
+}
+
+// scriptedLogin answers what a client sends before it gets to work.
+func scriptedLogin(name string) []string {
+	if name == "AUTHENTICATE" {
+		return []string{"{tag} OK [CAPABILITY IMAP4rev1 UIDPLUS] logged in"}
+	}
+	return nil
+}
+
+const scriptedGreeting = "* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN] ready"
+
+// takeAppend reads the message of an APPEND command and its closing line
+// break, and reports whether all of it arrived.
+func takeAppend(c *imaptest.Conn, args string) bool {
+	size, ok := imaptest.LiteralSize(args)
+	if !ok {
+		return false
+	}
+	c.Continue()
+	return c.Discard(size+2) == size+2
+}
+
+// A connection kept from earlier work may be dead without the client
+// knowing. A change is not risked on it: the connection is checked first,
+// and the message is added once, on a new one.
+func TestAppendChecksAKeptConnection(t *testing.T) {
+	var appended atomic.Int64
+	srv := imaptest.NewScripted(t, func(c *imaptest.Conn) {
+		c.Send(scriptedGreeting)
+		c.Serve(func(name, args string) []string {
+			switch name {
+			case "NOOP":
+				// The first connection has died quietly.
+				c.Close()
+				return []string{}
+			case "APPEND":
+				if takeAppend(c, args) {
+					appended.Add(1)
+				}
+				return []string{"{tag} OK [APPENDUID 7 1] done"}
+			}
+			return scriptedLogin(name)
+		})
+	})
+	r, _ := newReader(t, srv, "pw")
+	ctx := context.Background()
+	if _, err := r.Folders(ctx); err != nil { // leaves a connection to be kept
+		t.Fatal(err)
+	}
+	got, err := NewWriter(r).Append(ctx, "INBOX", nil, time.Time{}, []byte(multipart))
+	if err != nil {
+		t.Fatalf("adding a message after the kept connection died: %v", err)
+	}
+	if got.UID != 1 || got.UIDValidity != 7 {
+		t.Errorf("added as %+v", got)
+	}
+	if n := appended.Load(); n != 1 {
+		t.Errorf("the message was added %d times, want once", n)
+	}
+	if srv.Count("APPEND") != 1 || srv.Connections() != 2 {
+		t.Errorf("%d APPEND commands on %d connections, want 1 on the second of 2", srv.Count("APPEND"), srv.Connections())
+	}
+}
+
+// A message that is lost part-way is reported and not sent again: the
+// server may have filed it. The connection it was on is not used again,
+// since the server would take the next command for the rest of the message.
+func TestAppendIsNotRepeated(t *testing.T) {
+	srv := imaptest.NewScripted(t, func(c *imaptest.Conn) {
+		c.Send(scriptedGreeting)
+		c.Serve(func(name, args string) []string {
+			if name == "APPEND" {
+				size, _ := imaptest.LiteralSize(args)
+				c.Continue()
+				c.Discard(size / 2)
+				c.Close()
+				return []string{}
+			}
+			return scriptedLogin(name)
+		})
+	})
+	r, _ := newReader(t, srv, "pw")
+	ctx := context.Background()
+	if _, err := r.Folders(ctx); err != nil { // so that the message goes over a kept connection
+		t.Fatal(err)
+	}
+	if _, err := NewWriter(r).Append(ctx, "INBOX", nil, time.Time{}, []byte(multipart)); err == nil {
+		t.Fatal("a message that was cut off part-way was reported as added")
+	}
+	if n := srv.Count("APPEND"); n != 1 {
+		t.Fatalf("APPEND was sent %d times, want once", n)
+	}
+	started := time.Now()
+	if _, err := r.Folders(ctx); err != nil {
+		t.Fatalf("the next piece of work: %v", err)
+	}
+	if took := time.Since(started); took > patience/2 {
+		t.Errorf("the next piece of work took %s: it went over the connection the message was lost on", took)
+	}
+	if n := srv.Connections(); n != 2 {
+		t.Errorf("%d connections, want 2: the one the message was lost on, and a new one", n)
+	}
+}
+
+// A change other than adding a message is not repeated either. On a server
+// without MOVE a message is copied and the original deleted; copying it
+// twice would leave two.
+func TestMoveIsNotRepeated(t *testing.T) {
+	srv := imaptest.NewScripted(t, func(c *imaptest.Conn) {
+		c.Send(scriptedGreeting)
+		c.Serve(func(name, args string) []string {
+			switch name {
+			case "SELECT":
+				return []string{"* 1 EXISTS", "* OK [UIDVALIDITY 7] ok", "* OK [UIDNEXT 2] ok", "{tag} OK [READ-WRITE] done"}
+			case "UID COPY":
+				// Copied, but the answer never reaches the client.
+				c.Close()
+				return []string{}
+			}
+			return scriptedLogin(name)
+		})
+	})
+	r, _ := newReader(t, srv, "pw")
+	ctx := context.Background()
+	if _, err := r.Folders(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewWriter(r).Move(ctx, "INBOX", 7, []uint32{1}, "Archive"); err == nil {
+		t.Fatal("a move whose answer was lost was reported as done")
+	}
+	if n := srv.Count("UID COPY"); n != 1 {
+		t.Fatalf("UID COPY was sent %d times, want once", n)
+	}
+}
+
+// A large message on a slow line takes longer than one command may, and
+// so may the server to file it. Neither is cut off while it is moving.
+func TestAppendOnASlowLine(t *testing.T) {
+	const limit = time.Second
+	message := []byte("Subject: large\r\n\r\n" + strings.Repeat(strings.Repeat("x", 76)+"\r\n", 32<<20/78))
+	for _, test := range []struct {
+		name string
+		take func(c *imaptest.Conn, size int)
+	}{
+		{"slow to arrive", func(c *imaptest.Conn, size int) {
+			// Longer than the limit in all, with no pause near it.
+			for left := size + 2; left > 0; left -= 4 << 20 {
+				c.Discard(min(left, 4<<20))
+				time.Sleep(limit * 3 / 10)
+			}
+		}},
+		{"slow to file", func(c *imaptest.Conn, size int) {
+			c.Discard(size + 2)
+			time.Sleep(2 * limit)
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			srv := imaptest.NewScripted(t, func(c *imaptest.Conn) {
+				c.Send(scriptedGreeting)
+				c.Serve(func(name, args string) []string {
+					if name == "APPEND" {
+						size, _ := imaptest.LiteralSize(args)
+						c.Continue()
+						test.take(c, size)
+						return []string{"{tag} OK [APPENDUID 7 1] done"}
+					}
+					return scriptedLogin(name)
+				})
+			})
+			r, _ := newReader(t, srv, "pw")
+			r.commandTimeout = limit
+			started := time.Now()
+			if _, err := NewWriter(r).Append(context.Background(), "INBOX", nil, time.Time{}, message); err != nil {
+				t.Fatalf("after %s: %v", time.Since(started).Round(time.Millisecond), err)
+			}
+			if took := time.Since(started); took < limit {
+				t.Fatalf("the message took %s, so the limit of %s was not tested", took, limit)
+			}
+		})
+	}
 }
 
 func TestFolderChanges(t *testing.T) {

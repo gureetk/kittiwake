@@ -207,9 +207,11 @@ func (r *Reader) Contents(ctx context.Context, name string) (*Contents, error) {
 		}
 		var all imap.UIDSet
 		all.AddRange(1, 0) // 1:*
-		return c.Do("listing the messages in a folder", func() error {
+		// A large folder takes a while to list; the time limit counts from
+		// the last stretch of it to arrive.
+		return c.DoMoving("listing the messages in a folder", func(more func(time.Duration)) error {
 			cmd := c.Client.Fetch(all, &imap.FetchOptions{UID: true, Flags: true})
-			for {
+			for n := 1; ; n++ {
 				msg := cmd.Next()
 				if msg == nil {
 					break
@@ -222,12 +224,18 @@ func (r *Reader) Contents(ctx context.Context, name string) (*Contents, error) {
 				if buf.UID != 0 {
 					out.Flags[uint32(buf.UID)] = flagStrings(buf.Flags)
 				}
+				if n%listStretch == 0 {
+					more(r.commandTimeout)
+				}
 			}
 			return cmd.Close()
 		})
 	})
 	return out, err
 }
+
+// listStretch is how many messages of a folder's listing count as progress.
+const listStretch = 500
 
 func flagStrings(flags []imap.Flag) []string {
 	out := make([]string, len(flags))

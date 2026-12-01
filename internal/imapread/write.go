@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"time"
 
 	"github.com/emersion/go-imap/v2"
@@ -17,6 +16,10 @@ import (
 // one part of the package that does: everything on Reader leaves the
 // mailbox as it is. Each method opens the folder it works on with SELECT,
 // and a test holds each to the commands it needs.
+//
+// No change is ever sent twice. Where the reader tries again on a new
+// connection, the writer reports the failure: the server may have carried
+// the command out before the connection broke. See Reader.once.
 //
 // It never sends a bare EXPUNGE, which would remove every message marked
 // \Deleted in the folder, other clients' too. Where the server cannot
@@ -73,7 +76,7 @@ func (w *Writer) SetFlags(ctx context.Context, folder string, validity uint32, u
 	if len(uids) == 0 || len(add)+len(remove) == 0 {
 		return nil
 	}
-	return w.r.with(ctx, func(c *conn) error {
+	return w.r.once(ctx, func(c *conn) error {
 		if _, err := c.selectFolder(folder, validity); err != nil {
 			return err
 		}
@@ -113,7 +116,7 @@ func (w *Writer) Move(ctx context.Context, from string, validity uint32, uids []
 		return Moved{UIDs: map[uint32]uint32{}}, nil
 	}
 	var moved Moved
-	err := w.r.with(ctx, func(c *conn) error {
+	err := w.r.once(ctx, func(c *conn) error {
 		if _, err := c.selectFolder(from, validity); err != nil {
 			return err
 		}
@@ -195,7 +198,7 @@ func (w *Writer) Delete(ctx context.Context, folder string, validity uint32, uid
 	if len(uids) == 0 {
 		return nil
 	}
-	return w.r.with(ctx, func(c *conn) error {
+	return w.r.once(ctx, func(c *conn) error {
 		if _, err := c.selectFolder(folder, validity); err != nil {
 			return err
 		}
@@ -211,21 +214,39 @@ type Appended struct {
 	UID         uint32
 }
 
-// Append adds a message of size octets, read from body, to a folder, with
-// the flags and the received date given. A zero date leaves it to the
-// server.
-func (w *Writer) Append(ctx context.Context, folder string, flags []string, date time.Time, size int64, body io.Reader) (Appended, error) {
+// appendChunk is how much of a message is written under one time limit,
+// so that a large message on a slow line is not cut off while it is still
+// moving.
+const appendChunk = 32 << 10
+
+// Append adds a message to a folder, with the flags and the received date
+// given. A zero date leaves it to the server.
+//
+// A message is announced by its size and then sent. If sending stops
+// short, the server takes whatever comes next on the connection for the
+// rest of the message. A failure part-way is therefore not the server's
+// answer, and ends the connection, as imapconn.Conn.Do says.
+func (w *Writer) Append(ctx context.Context, folder string, flags []string, date time.Time, message []byte) (Appended, error) {
 	var out Appended
-	err := w.r.with(ctx, func(c *conn) error {
-		err := c.Do("adding a message", func() error {
-			cmd := c.Client.Append(folder, size, &imap.AppendOptions{Flags: imapFlags(flags), Time: date})
-			if _, err := io.Copy(cmd, io.LimitReader(body, size)); err != nil {
-				cmd.Close()
-				return err
+	err := w.r.once(ctx, func(c *conn) error {
+		limit := w.r.commandTimeout
+		err := c.DoMoving("adding a message", func(more func(time.Duration)) error {
+			cmd := c.Client.Append(folder, int64(len(message)), &imap.AppendOptions{Flags: imapFlags(flags), Time: date})
+			for rest := message; len(rest) > 0; {
+				n := min(len(rest), appendChunk)
+				if _, err := cmd.Write(rest[:n]); err != nil {
+					cmd.Close()
+					return err
+				}
+				rest = rest[n:]
+				more(limit)
 			}
 			if err := cmd.Close(); err != nil {
 				return err
 			}
+			// What was written last may still be on its way, and the server
+			// files the message before it answers.
+			more(appendReplyLimits * limit)
 			data, err := cmd.Wait()
 			if err != nil {
 				return err
@@ -237,6 +258,10 @@ func (w *Writer) Append(ctx context.Context, folder string, flags []string, date
 	})
 	return out, err
 }
+
+// appendReplyLimits is how many command time limits the server gets to
+// answer once a whole message has been handed over.
+const appendReplyLimits = 4
 
 // CreateFolder makes a folder.
 func (w *Writer) CreateFolder(ctx context.Context, name string) error {
@@ -272,7 +297,7 @@ func (w *Writer) Subscribe(ctx context.Context, name string, on bool) error {
 // folderCommand runs a command on a folder. With existing, a refusal
 // that says the folder is missing becomes ErrNoFolder.
 func (w *Writer) folderCommand(ctx context.Context, action string, existing bool, fn func(*imapclient.Client) error) error {
-	return w.r.with(ctx, func(c *conn) error {
+	return w.r.once(ctx, func(c *conn) error {
 		err := c.Do(action, func() error { return fn(c.Client) })
 		if existing {
 			return moveError(err)

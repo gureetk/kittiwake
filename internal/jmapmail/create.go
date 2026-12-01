@@ -528,7 +528,7 @@ func addMessage(ctx context.Context, src *Source, box store.Mailbox, kw map[stri
 		flags = append(flags, imapFlag(k))
 	}
 	slices.Sort(flags)
-	added, err := src.Writer.Append(ctx, box.Name, flags, received, int64(len(data)), bytes.NewReader(data))
+	added, err := src.Writer.Append(ctx, box.Name, flags, received, data)
 	if err != nil {
 		return nil, nil, err
 	}

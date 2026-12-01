@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"regexp"
@@ -478,6 +479,44 @@ func TestRefusedLoginIsNotRepeated(t *testing.T) {
 	r.mu.Unlock()
 	if _, err := r.Folders(ctx); err != nil {
 		t.Fatalf("after the pause: %v", err)
+	}
+}
+
+// Listing a large folder may take longer than one command may, as long
+// as the listing keeps arriving.
+func TestContentsOfALargeFolder(t *testing.T) {
+	const limit = time.Second
+	srv := imaptest.NewScripted(t, func(c *imaptest.Conn) {
+		c.Send("* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN] ready")
+		c.Serve(func(name, args string) []string {
+			switch name {
+			case "AUTHENTICATE":
+				return []string{"{tag} OK [CAPABILITY IMAP4rev1] logged in"}
+			case "EXAMINE":
+				return []string{"* 2000 EXISTS", "* OK [UIDVALIDITY 7] ok", "* OK [UIDNEXT 2001] ok", "{tag} OK [READ-ONLY] done"}
+			case "UID FETCH":
+				for uid := 1; uid <= 2000; uid++ {
+					c.Send(fmt.Sprintf("* %d FETCH (UID %d FLAGS (\\Seen))", uid, uid))
+					if uid%500 == 0 {
+						time.Sleep(limit * 3 / 10)
+					}
+				}
+			}
+			return nil
+		})
+	})
+	r, _ := newReader(t, srv, "pw")
+	r.commandTimeout = limit
+	started := time.Now()
+	c, err := r.Contents(context.Background(), "INBOX")
+	if err != nil {
+		t.Fatalf("after %s: %v", time.Since(started).Round(time.Millisecond), err)
+	}
+	if len(c.Flags) != 2000 {
+		t.Errorf("%d messages listed, want 2000", len(c.Flags))
+	}
+	if took := time.Since(started); took < limit {
+		t.Fatalf("the listing took %s, so the limit of %s was not tested", took, limit)
 	}
 }
 
