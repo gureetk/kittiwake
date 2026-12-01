@@ -7,6 +7,7 @@ require (
 	github.com/emersion/go-imap/v2 v2.0.0-beta.8
 	github.com/emersion/go-sasl v0.0.0-20241020182733-b788ff22d5a6
 	github.com/ncruces/go-sqlite3 v0.38.1
+	golang.org/x/text v0.44.0
 )
 
 require (

@@ -265,6 +265,17 @@ func (s *Server) Deliver(folder string) uint32 {
 	return s.DeliverMessage(folder, message)
 }
 
+// DeliverAt adds the given message to a folder as received at the given
+// time, and returns its UID.
+func (s *Server) DeliverAt(folder, text string, when time.Time) uint32 {
+	s.tb.Helper()
+	data, err := s.user.Append(folder, strings.NewReader(text), &imap.AppendOptions{Time: when})
+	if err != nil {
+		s.tb.Fatal(err)
+	}
+	return uint32(data.UID)
+}
+
 // DeliverMessage adds the given message to a folder and returns its UID.
 // The text is a whole message as it travels: header lines, an empty line and
 // the body, with lines ending in "\r\n".

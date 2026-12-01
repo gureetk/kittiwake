@@ -2,6 +2,7 @@ package jmap
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 )
@@ -47,14 +48,31 @@ var (
 	errServerFail      = &MethodError{Type: "serverFail", Description: "the server could not complete the call"}
 )
 
-// ErrorFor returns the method error to answer with for err: err itself if
-// it is one, and otherwise a serverFail, which says nothing about the
-// cause. Causes go to the log, not to the client.
+// ErrorFor returns the method error to answer with for err: the one it is
+// or wraps, and otherwise a serverFail, which says nothing about the cause.
+// Causes go to the log, not to the client.
 func ErrorFor(err error) *MethodError {
-	if me, ok := err.(*MethodError); ok {
+	var me *MethodError
+	if errors.As(err, &me) {
 		return me
 	}
 	return errServerFail
+}
+
+// Because returns err, a method error for the client, wrapping cause, which
+// is logged and not sent.
+func Because(err *MethodError, cause error) error {
+	return &wrapped{me: err, cause: cause}
+}
+
+type wrapped struct {
+	me    *MethodError
+	cause error
+}
+
+func (w *wrapped) Error() string { return w.me.Type + ": " + w.cause.Error() }
+func (w *wrapped) Unwrap() []error {
+	return []error{w.me, w.cause}
 }
 
 // problem is a request-level error (RFC 8620, section 3.6.1), written as

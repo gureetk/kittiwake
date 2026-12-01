@@ -1,0 +1,147 @@
+// Package jmapmail serves a mailbox over JMAP (RFC 8621): the methods for
+// mailboxes, messages, threads and identities, and downloads of messages
+// and their attachments. It reads what it can from the index and fetches
+// the rest, such as the text of a message, from the mail server.
+//
+// This is the read-only part. Nothing here changes the mailbox.
+package jmapmail
+
+import (
+	"context"
+	"errors"
+	"slices"
+
+	"github.com/gureetk/kittiwake/internal/imapread"
+	"github.com/gureetk/kittiwake/internal/jmap"
+	"github.com/gureetk/kittiwake/internal/store"
+)
+
+// CapSubmission is the capability Identity/get belongs to.
+const CapSubmission = "urn:ietf:params:jmap:submission"
+
+// Source is what the methods need to serve one account.
+type Source struct {
+	Index  *store.Account
+	Reader *imapread.Reader
+
+	// Stale is called when the mail server and the index disagree, as when
+	// a message the index has is no longer on the server. It should bring
+	// the index up to date soon. It may be nil.
+	Stale func()
+
+	// Name and Email describe the account's one identity: who its mail is
+	// from.
+	Name, Email string
+}
+
+// Register adds the mail methods and downloads to a server. Each account
+// served needs a *Source as its Data and AccountCapabilities as its
+// capabilities.
+func Register(s *jmap.Server) {
+	s.SetCapability(jmap.CapMail, map[string]any{})
+	s.SetCapability(CapSubmission, map[string]any{})
+	limits := s.Limits()
+	s.Register("Mailbox/get", jmap.CapMail, func(ctx context.Context, c *jmap.Call) (any, error) { return mailboxGet(ctx, c, limits) })
+	s.Register("Email/query", jmap.CapMail, emailQuery)
+	s.Register("Email/get", jmap.CapMail, func(ctx context.Context, c *jmap.Call) (any, error) { return emailGet(ctx, c, limits) })
+	s.Register("Thread/get", jmap.CapMail, func(ctx context.Context, c *jmap.Call) (any, error) { return threadGet(ctx, c, limits) })
+	s.Register("Identity/get", CapSubmission, identityGet)
+	s.Handle("GET /jmap/download/{account}/{blob}/{name}", download)
+}
+
+// AccountCapabilities returns the capability objects of an account served
+// by this package.
+func AccountCapabilities(limits jmap.Limits) map[string]any {
+	return map[string]any{
+		jmap.CapMail: map[string]any{
+			// IMAP keeps a message in one folder.
+			"maxMailboxesPerEmail":       1,
+			"maxMailboxDepth":            nil,
+			"maxSizeMailboxName":         490,
+			"maxSizeAttachmentsPerEmail": limits.MaxSizeUpload,
+			"emailQuerySortOptions":      []string{"receivedAt", "sentAt", "size"},
+			"mayCreateTopLevelMailbox":   false,
+		},
+		CapSubmission: map[string]any{
+			"maxDelayedSend":       0,
+			"submissionExtensions": map[string]any{},
+		},
+	}
+}
+
+// source returns what serves an account.
+func source(a *jmap.Account) *Source {
+	s, _ := a.Data.(*Source)
+	return s
+}
+
+// getArgs are the arguments every /get method takes (RFC 8620, 5.1).
+type getArgs struct {
+	AccountID  string    `json:"accountId"`
+	IDs        *[]string `json:"ids"`
+	Properties *[]string `json:"properties"`
+}
+
+// account resolves the accountId of a call.
+func account(c *jmap.Call, id string) (*jmap.Account, *Source, error) {
+	a, err := c.Account(id)
+	if err != nil {
+		return nil, nil, err
+	}
+	src := source(a)
+	if src == nil {
+		return nil, nil, &jmap.MethodError{Type: "accountNotSupportedByMethod"}
+	}
+	return a, src, nil
+}
+
+// properties works out which properties to return: those asked for, or
+// all known ones, and always the one named by always, if any. An unknown
+// property is an error.
+func properties(asked *[]string, known []string, isKnown func(string) bool, always string) ([]string, error) {
+	if asked == nil {
+		return known, nil
+	}
+	props := []string{}
+	if always != "" {
+		props = append(props, always)
+	}
+	for _, p := range *asked {
+		if !slices.Contains(known, p) && (isKnown == nil || !isKnown(p)) {
+			return nil, &jmap.MethodError{Type: "invalidArguments", Description: "unknown property " + p}
+		}
+		if !slices.Contains(props, p) {
+			props = append(props, p)
+		}
+	}
+	return props, nil
+}
+
+// pick keeps the given properties of an object.
+func pick(obj map[string]any, props []string) map[string]any {
+	out := make(map[string]any, len(props))
+	for _, p := range props {
+		if v, ok := obj[p]; ok {
+			out[p] = v
+		}
+	}
+	return out
+}
+
+// tooLarge is the error for a /get that asks for more objects than the
+// server allows at once.
+var tooLarge = &jmap.MethodError{Type: "requestTooLarge"}
+
+// unavailable is the error for a call that needs the mail server when it
+// cannot be reached.
+var unavailable = &jmap.MethodError{Type: "serverUnavailable", Description: "the mail server could not be reached; try again later"}
+
+// fromServer turns an error from the mail server into one for the client,
+// keeping the cause for the log.
+func fromServer(err error) error {
+	var me *jmap.MethodError
+	if errors.As(err, &me) {
+		return err
+	}
+	return jmap.Because(unavailable, err)
+}

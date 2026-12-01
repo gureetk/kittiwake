@@ -351,13 +351,18 @@ func TestReadsNamesAndSubjectsAsServersSendThem(t *testing.T) {
 			want: Message{FromName: `Sm\ith, "Al"`, FromAddress: "al@example.org", Subject: `Said "hello"`},
 		},
 		{
-			name:    "a character set that cannot be read",
+			name:    "character sets beyond the western ones",
 			subject: `"=?gb2312?B?xOO6ww==?="`, from: `(("=?shift_jis?B?k/qWe4zq?=" NIL "taro" "example.org"))`,
+			want: Message{FromName: "日本語", FromAddress: "taro@example.org", Subject: "你好"},
+		},
+		{
+			name:    "a character set that cannot be read",
+			subject: `"=?x-unheard-of?B?xOO6ww==?="`, from: `(("=?x-unheard-of?B?k/qWe4zq?=" NIL "taro" "example.org"))`,
 			want: Message{FromAddress: "taro@example.org"},
 		},
 		{
 			name:    "one piece of several that cannot be read",
-			subject: `"Re: =?utf-8?q?Gr=C3=BC=C3=9Fe?= =?koi8-r?B?8NLJ18XU?="`, from: alice,
+			subject: `"Re: =?utf-8?q?Gr=C3=BC=C3=9Fe?= =?x-unheard-of?B?8NLJ18XU?="`, from: alice,
 			want: Message{FromName: "Alice", FromAddress: "alice@example.org"},
 		},
 		{
@@ -480,6 +485,11 @@ func TestCharsetReader(t *testing.T) {
 		{"windows-1252", "\x80\x85\x99 na\xefve", "€…™ naïve"},
 		{"CP1252", "\x8a\x9a\x9f", "ŠšŸ"},
 		{"windows-1252", "\x81", "\ufffd"},
+		{"gb2312", "\xc4\xe3\xba\xc3", "你好"},
+		{"Shift_JIS", "\x82\xa0", "あ"},
+		{"koi8-r", "\xf0\xd2\xc9", "При"},
+		{"iso-8859-2", "\xb1", "ą"},
+		{"windows-1251", "\xcf", "П"},
 		{"iso-8859-15", "\xa4\xa6\xa8\xb4\xb8\xbc\xbd\xbe na\xefve", "€ŠšŽžŒœŸ naïve"},
 		{"Latin9", "\xa4", "€"},
 		{"iso-8859-15*fr", "\xbd", "œ"},
@@ -496,7 +506,7 @@ func TestCharsetReader(t *testing.T) {
 		}
 	}
 
-	for _, charset := range []string{"gb2312", "shift_jis", "koi8-r", "iso-8859-2", "windows-1251", "utf-7", "", "x"} {
+	for _, charset := range []string{"utf-7", "", "x", "nonsense-charset"} {
 		if _, err := charsetReader(charset, strings.NewReader("abc")); err == nil {
 			t.Errorf("%q: accepted, want it reported as unsupported", charset)
 		}

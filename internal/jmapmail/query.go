@@ -1,0 +1,273 @@
+package jmapmail
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"time"
+
+	"github.com/emersion/go-imap/v2"
+
+	"github.com/gureetk/kittiwake/internal/jmap"
+	"github.com/gureetk/kittiwake/internal/store"
+)
+
+// maxQueryLimit is the most ids one Email/query returns. A client that
+// asks for more is told so and pages.
+const maxQueryLimit = 10000
+
+type queryArgs struct {
+	AccountID       string          `json:"accountId"`
+	Filter          json.RawMessage `json:"filter"`
+	Sort            []sortArg       `json:"sort"`
+	Position        int             `json:"position"`
+	Anchor          *string         `json:"anchor"`
+	AnchorOffset    int             `json:"anchorOffset"`
+	Limit           *int            `json:"limit"`
+	CalculateTotal  bool            `json:"calculateTotal"`
+	CollapseThreads bool            `json:"collapseThreads"`
+}
+
+type sortArg struct {
+	Property    string `json:"property"`
+	IsAscending *bool  `json:"isAscending"`
+	Keyword     string `json:"keyword"`
+	Collation   string `json:"collation"`
+}
+
+// condition is a JMAP Email FilterCondition (RFC 8621, 4.4.1).
+type condition struct {
+	InMailbox               *string    `json:"inMailbox"`
+	InMailboxOtherThan      []string   `json:"inMailboxOtherThan"`
+	Before                  *time.Time `json:"before"`
+	After                   *time.Time `json:"after"`
+	MinSize                 *int64     `json:"minSize"`
+	MaxSize                 *int64     `json:"maxSize"`
+	AllInThreadHaveKeyword  *string    `json:"allInThreadHaveKeyword"`
+	SomeInThreadHaveKeyword *string    `json:"someInThreadHaveKeyword"`
+	NoneInThreadHaveKeyword *string    `json:"noneInThreadHaveKeyword"`
+	HasKeyword              *string    `json:"hasKeyword"`
+	NotKeyword              *string    `json:"notKeyword"`
+	HasAttachment           *bool      `json:"hasAttachment"`
+	Text                    *string    `json:"text"`
+	From                    *string    `json:"from"`
+	To                      *string    `json:"to"`
+	Cc                      *string    `json:"cc"`
+	Bcc                     *string    `json:"bcc"`
+	Subject                 *string    `json:"subject"`
+	Body                    *string    `json:"body"`
+	Header                  []string   `json:"header"`
+}
+
+func unsupportedFilter(what string) error {
+	return &jmap.MethodError{Type: "unsupportedFilter", Description: what}
+}
+
+func emailQuery(ctx context.Context, c *jmap.Call) (any, error) {
+	var args queryArgs
+	if err := c.Decode(&args); err != nil {
+		return nil, err
+	}
+	_, src, err := account(c, args.AccountID)
+	if err != nil {
+		return nil, err
+	}
+	if args.Limit != nil && *args.Limit < 0 {
+		return nil, &jmap.MethodError{Type: "invalidArguments", Description: "limit is negative"}
+	}
+
+	q := store.Query{CollapseThreads: args.CollapseThreads}
+	for _, s := range args.Sort {
+		if s.Property != "receivedAt" && s.Property != "sentAt" && s.Property != "size" {
+			return nil, &jmap.MethodError{Type: "unsupportedSort", Description: "messages can be sorted by receivedAt, sentAt and size"}
+		}
+		asc := true // the default, as RFC 8620 says
+		if s.IsAscending != nil {
+			asc = *s.IsAscending
+		}
+		q.Sort = append(q.Sort, store.Sort{Property: s.Property, Ascending: asc})
+	}
+	if len(args.Filter) > 0 && string(args.Filter) != "null" {
+		f := &filterer{ctx: ctx, src: src}
+		if q.Filter, err = f.filter(args.Filter, 0); err != nil {
+			return nil, err
+		}
+	}
+
+	ids, state, err := src.Index.Query(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+
+	total := len(ids)
+	start := args.Position
+	if args.Anchor != nil {
+		i := slices.Index(ids, *args.Anchor)
+		if i < 0 {
+			return nil, &jmap.MethodError{Type: "anchorNotFound"}
+		}
+		start = i + args.AnchorOffset
+	} else if start < 0 {
+		start += total
+	}
+	start = max(0, min(start, total))
+	limit := maxQueryLimit
+	if args.Limit != nil && *args.Limit < limit {
+		limit = *args.Limit
+	}
+	end := min(total, start+limit)
+	out := map[string]any{
+		"accountId":           args.AccountID,
+		"queryState":          state,
+		"canCalculateChanges": false,
+		"position":            start,
+		"ids":                 ids[start:end],
+	}
+	if args.CalculateTotal {
+		out["total"] = total
+	}
+	if args.Limit == nil || *args.Limit > maxQueryLimit {
+		out["limit"] = maxQueryLimit
+	}
+	return out, nil
+}
+
+// filterer turns a JMAP filter into one for the index, asking the mail
+// server about the conditions the index cannot check.
+type filterer struct {
+	ctx context.Context
+	src *Source
+}
+
+// maxFilterDepth bounds how deeply operators may nest.
+const maxFilterDepth = 16
+
+func (f *filterer) filter(raw json.RawMessage, depth int) (store.Filter, error) {
+	if depth > maxFilterDepth {
+		return nil, unsupportedFilter("the filter nests too deeply")
+	}
+	var probe map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		return nil, &jmap.MethodError{Type: "invalidArguments", Description: "a filter is an object"}
+	}
+	if op, ok := probe["operator"]; ok {
+		var operator string
+		var conditions []json.RawMessage
+		if json.Unmarshal(op, &operator) != nil || json.Unmarshal(probe["conditions"], &conditions) != nil {
+			return nil, &jmap.MethodError{Type: "invalidArguments", Description: "an operator needs conditions"}
+		}
+		if operator != "AND" && operator != "OR" && operator != "NOT" {
+			return nil, unsupportedFilter("unknown operator " + operator)
+		}
+		out := store.Operator{Op: operator}
+		for _, c := range conditions {
+			sub, err := f.filter(c, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			out.Conditions = append(out.Conditions, sub)
+		}
+		return out, nil
+	}
+
+	var c condition
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return nil, &jmap.MethodError{Type: "invalidArguments", Description: "the filter cannot be read"}
+	}
+	if c.HasAttachment != nil {
+		return nil, unsupportedFilter("hasAttachment")
+	}
+	cond := store.Condition{InMailboxOtherThan: c.InMailboxOtherThan, MinSize: c.MinSize, MaxSize: c.MaxSize}
+	str := func(p *string) string {
+		if p == nil {
+			return ""
+		}
+		return *p
+	}
+	cond.InMailbox = str(c.InMailbox)
+	cond.HasKeyword, cond.NotKeyword = str(c.HasKeyword), str(c.NotKeyword)
+	cond.AllInThreadHaveKeyword = str(c.AllInThreadHaveKeyword)
+	cond.SomeInThreadHaveKeyword = str(c.SomeInThreadHaveKeyword)
+	cond.NoneInThreadHaveKeyword = str(c.NoneInThreadHaveKeyword)
+	if c.Before != nil {
+		cond.Before = *c.Before
+	}
+	if c.After != nil {
+		cond.After = *c.After
+	}
+	if c.InMailbox != nil && *c.InMailbox == "" {
+		return store.IDSet{}, nil
+	}
+
+	// What the index cannot check, the server is asked.
+	var criteria imap.SearchCriteria
+	header := func(name string, v *string) {
+		if v != nil {
+			criteria.Header = append(criteria.Header, imap.SearchCriteriaHeaderField{Key: name, Value: *v})
+		}
+	}
+	if c.Text != nil {
+		criteria.Text = append(criteria.Text, *c.Text)
+	}
+	if c.Body != nil {
+		criteria.Body = append(criteria.Body, *c.Body)
+	}
+	header("From", c.From)
+	header("To", c.To)
+	header("Cc", c.Cc)
+	header("Bcc", c.Bcc)
+	header("Subject", c.Subject)
+	switch len(c.Header) {
+	case 0:
+	case 1:
+		criteria.Header = append(criteria.Header, imap.SearchCriteriaHeaderField{Key: c.Header[0]})
+	case 2:
+		criteria.Header = append(criteria.Header, imap.SearchCriteriaHeaderField{Key: c.Header[0], Value: c.Header[1]})
+	default:
+		return nil, &jmap.MethodError{Type: "invalidArguments", Description: "header takes a name and at most one value"}
+	}
+	if len(criteria.Text)+len(criteria.Body)+len(criteria.Header) == 0 {
+		return cond, nil
+	}
+	found, err := f.search(&criteria, cond.InMailbox)
+	if err != nil {
+		return nil, err
+	}
+	return store.Operator{Op: "AND", Conditions: []store.Filter{cond, found}}, nil
+}
+
+// search asks the server which messages match, in one folder or in all,
+// and returns their ids.
+func (f *filterer) search(criteria *imap.SearchCriteria, onlyIn string) (store.IDSet, error) {
+	boxes, _, _, err := f.src.Index.Mailboxes(f.ctx)
+	if err != nil {
+		return nil, err
+	}
+	ids := store.IDSet{}
+	for _, b := range boxes {
+		if !b.Selectable || b.UIDValidity == 0 || (onlyIn != "" && b.ID != onlyIn) {
+			continue
+		}
+		uids, err := f.src.Reader.Search(f.ctx, b.Name, b.UIDValidity, criteria)
+		if err != nil {
+			if f.src.Stale != nil {
+				f.src.Stale()
+			}
+			return nil, fromServer(fmt.Errorf("searching a folder: %w", err))
+		}
+		if len(uids) == 0 {
+			continue
+		}
+		_, indexed, err := f.src.Index.Folder(f.ctx, b.Name)
+		if err != nil {
+			return nil, err
+		}
+		for _, uid := range uids {
+			if e, ok := indexed[uid]; ok {
+				ids = append(ids, e.ID)
+			}
+		}
+	}
+	return ids, nil
+}
