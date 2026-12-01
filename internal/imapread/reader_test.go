@@ -473,10 +473,10 @@ func TestRefusedLoginIsNotRepeated(t *testing.T) {
 	}
 
 	// Once the pause is over, it tries again.
-	r.mu.Lock()
-	r.quietTill = time.Now()
+	r.logins.mu.Lock()
+	r.logins.quietTill = time.Now()
 	r.opts.Password = func() (string, error) { return imaptest.Password, nil }
-	r.mu.Unlock()
+	r.logins.mu.Unlock()
 	if _, err := r.Folders(ctx); err != nil {
 		t.Fatalf("after the pause: %v", err)
 	}
@@ -616,5 +616,106 @@ func TestQuotas(t *testing.T) {
 	r, _ = newReader(t, plain, imaptest.Password)
 	if _, err := r.Quotas(context.Background()); !errors.Is(err, ErrNoQuota) {
 		t.Errorf("without QUOTA: %v", err)
+	}
+}
+
+// A reader set apart has connections of its own: work given to it goes on
+// while every connection of the reader it came from is in use, and the
+// other way round.
+func TestAReaderSetApart(t *testing.T) {
+	srv := imaptest.NewServer(t)
+	srv.Deliver("INBOX")
+	r, _ := newReader(t, srv, imaptest.Password)
+	apart := r.Apart(1)
+	t.Cleanup(apart.Close)
+	// Long enough for anything that is going to happen, and not for ever.
+	ctx, done := context.WithTimeout(context.Background(), 20*time.Second)
+	defer done()
+	soon := func() (context.Context, context.CancelFunc) { return context.WithTimeout(ctx, 200*time.Millisecond) }
+
+	// A message being read holds its connection until it has been read,
+	// and read to the end it leaves the connection fit for more.
+	hold := func(from *Reader) (release func()) {
+		t.Helper()
+		rc, err := from.Open(ctx, "INBOX", 0, 1, Section{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return func() {
+			io.Copy(io.Discard, rc)
+			rc.Close()
+		}
+	}
+	one, two := hold(r), hold(r)
+	short, cancel := soon()
+	if _, err := r.Folders(short); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a third piece of work on a reader with both connections in use: %v", err)
+	}
+	cancel()
+	if _, err := apart.Contents(ctx, "INBOX"); err != nil {
+		t.Fatalf("the reader set apart, with the other's connections in use: %v", err)
+	}
+	if n := srv.Connections(); n != 3 {
+		t.Errorf("%d connections, want the two in use and one apart", n)
+	}
+
+	three := hold(apart)
+	one()
+	two()
+	short, cancel = soon()
+	if _, err := apart.Folders(short); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a second piece of work on a reader with its one connection in use: %v", err)
+	}
+	cancel()
+	if _, err := r.Folders(ctx); err != nil {
+		t.Fatalf("the first reader, with the other's connection in use: %v", err)
+	}
+	three()
+	if n := srv.Connections(); n != 3 {
+		t.Errorf("%d connections in all, want 3", n)
+	}
+
+	// Each is closed for itself.
+	r.Close()
+	if _, err := r.Folders(ctx); !errors.Is(err, ErrClosed) {
+		t.Errorf("the first reader after it was closed: %v", err)
+	}
+	if _, err := apart.Folders(ctx); err != nil {
+		t.Errorf("the reader set apart after the first was closed: %v", err)
+	}
+}
+
+// Two readers of one mailbox do not try a refused login twice as often.
+func TestReadersSetApartShareARefusal(t *testing.T) {
+	srv := imaptest.NewServer(t)
+	r, _ := newReader(t, srv, "wrong password")
+	apart := r.Apart(1)
+	t.Cleanup(apart.Close)
+	ctx := context.Background()
+	if _, err := r.Folders(ctx); err == nil {
+		t.Fatal("a wrong password was accepted")
+	}
+	for range 3 {
+		if _, err := apart.Folders(ctx); err == nil || !strings.Contains(err.Error(), "not logging in again yet") {
+			t.Fatalf("the reader set apart, after the other's login was refused: %v", err)
+		}
+	}
+	if n := srv.Logins(); n != 1 {
+		t.Fatalf("%d logins, want 1", n)
+	}
+
+	// And a login that works is good news for both.
+	r.logins.mu.Lock()
+	r.logins.quietTill = time.Now()
+	r.logins.mu.Unlock()
+	apart.opts.Password = func() (string, error) { return imaptest.Password, nil }
+	if _, err := apart.Folders(ctx); err != nil {
+		t.Fatalf("after the pause: %v", err)
+	}
+	r.logins.mu.Lock()
+	refusals := r.logins.refusals
+	r.logins.mu.Unlock()
+	if refusals != 0 {
+		t.Errorf("%d refusals still counted after a login that worked", refusals)
 	}
 }

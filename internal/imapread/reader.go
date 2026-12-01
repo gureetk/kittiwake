@@ -80,9 +80,19 @@ type Reader struct {
 
 	slots chan struct{} // one per connection that may be open
 
+	mu     sync.Mutex
+	idle   []*conn // open and unused, most recently used last
+	closed bool
+
+	// logins is shared with every reader set apart from this one.
+	logins *logins
+}
+
+// logins is what the readers of one mailbox know between them about
+// logging in. After a refusal none of them tries again for a while: the
+// server counts refused logins whichever connection they come over.
+type logins struct {
 	mu        sync.Mutex
-	idle      []*conn // open and unused, most recently used last
-	closed    bool
 	refusals  int       // refused logins in a row
 	refused   error     // the last refusal
 	quietTill time.Time // no login before this time
@@ -116,9 +126,29 @@ func New(opts Options) (*Reader, error) {
 		idleTimeout:    defaultIdleTimeout,
 		commandTimeout: defaultCommandTimeout,
 		dialTimeout:    defaultDialTimeout,
+		logins:         new(logins),
 	}
 	r.slots = make(chan struct{}, r.maxConns)
 	return r, nil
+}
+
+// Apart returns a reader of the same mailbox that has connections of its
+// own, at most conns at a time. Work given to one of the two never waits
+// for a connection that the other is using. They share what they know
+// about logging in, so that a login the server refuses is not tried twice
+// as often for there being two of them. Each is closed for itself.
+func (r *Reader) Apart(conns int) *Reader {
+	conns = max(conns, 1)
+	return &Reader{
+		opts:           r.opts,
+		log:            r.log,
+		maxConns:       conns,
+		idleTimeout:    r.idleTimeout,
+		commandTimeout: r.commandTimeout,
+		dialTimeout:    r.dialTimeout,
+		slots:          make(chan struct{}, conns),
+		logins:         r.logins,
+	}
 }
 
 // ErrClosed is returned once the reader has been closed.
@@ -265,13 +295,13 @@ func (r *Reader) put(c *conn, broken bool) {
 // dial opens and logs in a new connection, unless a recent login was
 // refused.
 func (r *Reader) dial(ctx context.Context) (*conn, error) {
-	r.mu.Lock()
-	if time.Now().Before(r.quietTill) {
-		err := r.refused
-		r.mu.Unlock()
+	r.logins.mu.Lock()
+	if time.Now().Before(r.logins.quietTill) {
+		err := r.logins.refused
+		r.logins.mu.Unlock()
 		return nil, fmt.Errorf("not logging in again yet after a refusal: %w", err)
 	}
-	r.mu.Unlock()
+	r.logins.mu.Unlock()
 
 	password, err := r.opts.Password()
 	if err != nil {
@@ -304,24 +334,25 @@ func (r *Reader) dial(ctx context.Context) (*conn, error) {
 		ic.Close()
 		return nil, err
 	}
-	r.mu.Lock()
-	r.refusals, r.refused = 0, nil
-	r.mu.Unlock()
+	r.logins.mu.Lock()
+	r.logins.refusals, r.logins.refused = 0, nil
+	r.logins.mu.Unlock()
 	return &conn{Conn: ic, caps: caps}, nil
 }
 
 // refusal notes a refused login and works out how long to wait before the
 // next one.
 func (r *Reader) refusal(err error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	l := r.logins
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	wait := loginBackoffMin
-	for i := 0; i < r.refusals && wait < loginBackoffMax; i++ {
+	for i := 0; i < l.refusals && wait < loginBackoffMax; i++ {
 		wait *= 2
 	}
 	wait = min(wait, loginBackoffMax)
-	r.refusals++
-	r.refused = err
-	r.quietTill = time.Now().Add(wait)
+	l.refusals++
+	l.refused = err
+	l.quietTill = time.Now().Add(wait)
 	r.log.Error("the server refused the login for reading the mailbox", "error", err, "retry_in", wait.String())
 }

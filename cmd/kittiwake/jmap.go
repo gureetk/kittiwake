@@ -84,8 +84,14 @@ func newJMAP(cfg *config.Config, sender *push.Sender, logger *slog.Logger) (*jma
 		if err != nil {
 			return nil, fmt.Errorf("account %q: %w", acct.Name, err)
 		}
-		svc.readers = append(svc.readers, reader)
-		syncer, err := mailsync.New(mailsync.Options{Account: acct.Name, Index: idx, Reader: reader, Logger: logger})
+		// The syncer reads over a connection of its own. What apps ask for
+		// is read over the reader's two, and an app that takes its time
+		// over a download holds one of them for as long. A syncer that
+		// shared them would, with both held, stop following the mailbox,
+		// and nothing would be pushed.
+		syncReader := reader.Apart(1)
+		svc.readers = append(svc.readers, reader, syncReader)
+		syncer, err := mailsync.New(mailsync.Options{Account: acct.Name, Index: idx, Reader: syncReader, Logger: logger})
 		if err != nil {
 			return nil, fmt.Errorf("account %q: %w", acct.Name, err)
 		}
