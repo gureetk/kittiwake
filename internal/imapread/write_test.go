@@ -218,6 +218,50 @@ func TestAppend(t *testing.T) {
 	checkCommands(t, srv)
 }
 
+// A NO from the server is a refusal of the change, with the server's code
+// and its words kept apart from the error's own text. A server that is
+// unavailable for now has not refused, and neither has one whose folder is
+// missing, which has an error of its own.
+func TestRefusal(t *testing.T) {
+	srv := imaptest.NewServer(t, imaptest.WithCaps(imap.CapUIDPlus))
+	uid := srv.Deliver("INBOX")
+	r, _ := newReader(t, srv, imaptest.Password)
+	w := NewWriter(r)
+	ctx := context.Background()
+	v := validity(t, r, "INBOX")
+	seen := func(folder string) error {
+		return w.SetFlags(ctx, folder, v, []uint32{uid}, []string{`\Seen`}, nil)
+	}
+
+	srv.Refuse("STORE", imap.ResponseCodeNoPerm)
+	err := seen("INBOX")
+	var refusal *Refusal
+	if !errors.As(err, &refusal) || refusal.Code != imap.ResponseCodeNoPerm || !strings.Contains(refusal.Text, imaptest.RefusalText()) {
+		t.Fatalf("a refused change: %v (%+v)", err, refusal)
+	}
+	if strings.Contains(err.Error(), imaptest.RefusalText()) {
+		t.Errorf("the server's own words are in the error: %v", err)
+	}
+
+	srv.Refuse("STORE", imap.ResponseCodeUnavailable)
+	if err := seen("INBOX"); err == nil || errors.As(err, new(*Refusal)) {
+		t.Errorf("a server that is unavailable for now: %v, want an error that is not a refusal", err)
+	}
+	srv.Refuse("STORE", "")
+	if err := seen("Nowhere"); !errors.Is(err, ErrNoFolder) || errors.As(err, new(*Refusal)) {
+		t.Errorf("a missing folder: %v, want ErrNoFolder and no refusal", err)
+	}
+	if _, err := w.Append(ctx, "Nowhere", nil, time.Time{}, []byte(multipart)); !errors.Is(err, ErrNoFolder) || errors.As(err, new(*Refusal)) {
+		t.Errorf("a message for a missing folder: %v, want ErrNoFolder and no refusal", err)
+	}
+	if err := seen("INBOX"); err != nil {
+		t.Fatalf("once the server takes changes again: %v", err)
+	}
+	if n := srv.Connections(); n != 1 {
+		t.Errorf("%d connections: a refusal is no reason to give one up", n)
+	}
+}
+
 // scriptedLogin answers what a client sends before it gets to work.
 func scriptedLogin(name string) []string {
 	if name == "AUTHENTICATE" {

@@ -11,6 +11,8 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/emersion/go-imap/v2"
+
 	"github.com/gureetk/kittiwake/internal/imapread"
 	"github.com/gureetk/kittiwake/internal/jmap"
 	"github.com/gureetk/kittiwake/internal/store"
@@ -39,6 +41,30 @@ var (
 	errNotFound = &setError{Type: "notFound"}
 	readOnly    = &jmap.MethodError{Type: "accountReadOnly"}
 )
+
+// refused returns the SetError for a change the mail server declined, and
+// nil for any other failure. A server that says no has answered: trying
+// again later, which is what a client does with a server that could not be
+// reached, would get the same answer for ever. what says what was asked of
+// it, as in "add the message". The server's own explanation goes to the
+// client, whose mailbox it is about, and nowhere else.
+func refused(err error, what string) *setError {
+	var r *imapread.Refusal
+	if !errors.As(err, &r) {
+		return nil
+	}
+	e := &setError{Type: "forbidden", Description: "the mail server would not " + what}
+	switch r.Code {
+	case imap.ResponseCodeOverQuota:
+		e.Type = "overQuota"
+	case imap.ResponseCodeTooBig:
+		e.Type = "tooLarge"
+	}
+	if r.Text != "" {
+		e.Description += ": " + r.Text
+	}
+	return e
+}
 
 // emailSetArgs are Email/set's arguments.
 type emailSetArgs struct {
@@ -349,7 +375,7 @@ func (w *writer) run(changes []change, doomed []store.Email) error {
 		list := groups[k]
 		box := w.boxes[k.folder]
 		err := w.src.Writer.SetFlags(w.ctx, box.Name, box.UIDValidity, uidsOf(list), fields(k.add), fields(k.remove))
-		if w.gone(err, box, list) {
+		if w.gone(err, box, list) || w.refused(err, list, "change the keywords") {
 			continue
 		}
 		if err != nil {
@@ -375,14 +401,20 @@ func (w *writer) run(changes []change, doomed []store.Email) error {
 		list := moves[r]
 		from, to := w.boxes[r.from], w.boxes[r.to]
 		moved, err := w.src.Writer.Move(w.ctx, from.Name, from.UIDValidity, uidsOf(list), to.Name)
-		if w.gone(err, from, list) {
+		switch {
+		case w.gone(err, from, list):
+			w.stale(to.Name) // it may be the one that is not as the index has it
+			continue
+		case w.refused(err, list, "move the message"):
+			w.stale(from.Name, to.Name) // the refusal may have come after a copy was made
 			continue
 		}
 		if err != nil {
 			return err
 		}
-		if moved.UIDs == nil {
-			// The server did not say where they went; a sync of both
+		if moved.UIDs == nil || to.UIDValidity == 0 || moved.UIDValidity != to.UIDValidity {
+			// The server did not say where they went, or they went into a
+			// folder the index does not have as it is now. A sync of both
 			// folders finds them, and the index keeps their ids.
 			w.stale(from.Name, to.Name)
 			continue
@@ -409,7 +441,7 @@ func (w *writer) run(changes []change, doomed []store.Email) error {
 			uids[i], as[i] = e.UID, change{email: e}
 		}
 		err := w.src.Writer.Delete(w.ctx, box.Name, box.UIDValidity, uids)
-		if w.gone(err, box, as) {
+		if w.gone(err, box, as) || w.refused(err, as, "delete the message") {
 			continue
 		}
 		if err != nil {
@@ -433,6 +465,20 @@ func (w *writer) gone(err error, box store.Mailbox, list []change) bool {
 		w.failed[ch.email.ID] = errNotFound
 	}
 	w.stale(box.Name)
+	return true
+}
+
+// refused handles a change the mail server declined: the messages fail
+// with its answer, and the rest of the call goes on. It reports whether
+// that was the case.
+func (w *writer) refused(err error, list []change, what string) bool {
+	serr := refused(err, what)
+	if serr == nil {
+		return false
+	}
+	for _, ch := range list {
+		w.failed[ch.email.ID] = serr
+	}
 	return true
 }
 

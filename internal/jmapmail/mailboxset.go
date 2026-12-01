@@ -10,6 +10,8 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/emersion/go-imap/v2"
+
 	"github.com/gureetk/kittiwake/internal/imapread"
 	"github.com/gureetk/kittiwake/internal/jmap"
 	"github.com/gureetk/kittiwake/internal/store"
@@ -276,11 +278,19 @@ func (m *mailboxes) create(c *jmap.Call, raw json.RawMessage) (map[string]any, *
 	}
 
 	if err := m.src.Writer.CreateFolder(m.ctx, full); err != nil {
+		if serr := refusedFolder(err, "make the folder"); serr != nil {
+			m.stale(full) // the index and the server disagree about it
+			return nil, serr, nil
+		}
 		return nil, nil, err
 	}
 	if subscribe {
 		if err := m.src.Writer.Subscribe(m.ctx, full, true); err != nil {
-			return nil, nil, err
+			if refused(err, "") == nil {
+				return nil, nil, err
+			}
+			// Made, but not subscribed to: the client is told so below.
+			subscribe = false
 		}
 	}
 	if err := m.src.SyncFolders(m.ctx, full); err != nil {
@@ -374,6 +384,10 @@ func (m *mailboxes) update(c *jmap.Call, id string, patch map[string]json.RawMes
 			m.stale(box.Name)
 			return errNotFound, nil
 		}
+		if serr := refusedFolder(err, "rename the folder"); serr != nil {
+			m.stale(full)
+			return serr, nil
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -393,6 +407,9 @@ func (m *mailboxes) update(c *jmap.Call, id string, patch map[string]json.RawMes
 		}
 		if on != box.Subscribed {
 			if err := m.src.Writer.Subscribe(m.ctx, box.Name, on); err != nil {
+				if serr := refused(err, "change the subscription"); serr != nil {
+					return serr, nil
+				}
 				return nil, err
 			}
 			if err := m.src.Index.SetSubscribed(m.ctx, box.ID, on); err != nil {
@@ -422,16 +439,69 @@ func (m *mailboxes) destroy(c *jmap.Call, id string, removeEmails bool) (string,
 	case m.counts[box.ID].Emails > 0 && !removeEmails:
 		return "", &setError{Type: "mailboxHasEmail", Description: "the mailbox holds messages; set onDestroyRemoveEmails to destroy them with it"}, nil
 	}
+	if !removeEmails {
+		// Deleting a folder deletes what is in it, and the index may not
+		// know all that is: so the server is asked.
+		held, err := m.holdsMail(box)
+		switch {
+		case errors.Is(err, imapread.ErrNoFolder):
+			m.stale(box.Name)
+			return "", errNotFound, nil
+		case err != nil:
+			return "", nil, err
+		case held:
+			m.stale(box.Name)
+			return "", &setError{Type: "mailboxHasEmail", Description: "the mailbox holds messages on the mail server that are not listed here yet; set onDestroyRemoveEmails to destroy them with it"}, nil
+		}
+	}
 	err := m.src.Writer.DeleteFolder(m.ctx, box.Name)
 	if errors.Is(err, imapread.ErrNoFolder) {
 		m.stale(box.Name)
 		return "", errNotFound, nil
+	}
+	if serr := refusedFolder(err, "delete the folder"); serr != nil {
+		m.stale(box.Name)
+		return "", serr, nil
 	}
 	if err != nil {
 		return "", nil, err
 	}
 	m.list = slices.DeleteFunc(m.list, func(b store.Mailbox) bool { return b.ID == box.ID })
 	return box.ID, nil, nil
+}
+
+// refusedFolder is refused for a change to a folder, where the server's
+// response code can say more precisely what is wrong.
+func refusedFolder(err error, what string) *setError {
+	serr := refused(err, what)
+	var r *imapread.Refusal
+	if errors.As(err, &r) {
+		switch r.Code {
+		case imap.ResponseCodeAlreadyExists:
+			return invalidProperty("name", "there is a folder with that name on the mail server already")
+		case imap.ResponseCodeHasChildren:
+			return &setError{Type: "mailboxHasChild", Description: serr.Description}
+		}
+	}
+	return serr
+}
+
+// holdsMail asks the mail server whether a folder holds mail.
+//
+// The index can be behind the server: mail may have arrived since the last
+// sync, and a folder that has not been indexed yet looks empty. A message
+// marked \Deleted does not count. The index leaves such messages out, so no
+// client has them, and a folder that held nothing else could otherwise
+// never be destroyed.
+func (m *mailboxes) holdsMail(box store.Mailbox) (bool, error) {
+	if !box.Selectable {
+		return false, nil
+	}
+	uids, err := m.src.Reader.Search(m.ctx, box.Name, 0, &imap.SearchCriteria{NotFlag: []imap.Flag{imap.FlagDeleted}})
+	if err != nil {
+		return false, err
+	}
+	return len(uids) > 0, nil
 }
 
 func (m *mailboxes) stale(folder string) {

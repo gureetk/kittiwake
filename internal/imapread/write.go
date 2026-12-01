@@ -33,6 +33,42 @@ type Writer struct {
 // NewWriter returns a Writer that uses r's connections.
 func NewWriter(r *Reader) *Writer { return &Writer{r: r} }
 
+// Refusal is the server declining a change: it understood the command and
+// answered NO or BAD. Nothing is wrong with the connection, and asking
+// again will get the same answer. A server that cannot be reached, or that
+// says it is unavailable for now, is not a Refusal.
+type Refusal struct {
+	// Code is the response code the server gave with its answer, such as
+	// OVERQUOTA, or empty.
+	Code imap.ResponseCode
+
+	// Text is the server's own explanation. It is for whoever asked for
+	// the change, and not for logs: it can name a folder.
+	Text string
+
+	err error
+}
+
+func (r *Refusal) Error() string { return r.err.Error() }
+func (r *Refusal) Unwrap() error { return r.err }
+
+// change runs fn, which changes the mailbox, once (see Reader.once), and
+// sorts out the server's answer: a folder that is missing stays
+// ErrNoFolder, and any other NO or BAD becomes a *Refusal.
+func (w *Writer) change(ctx context.Context, fn func(*conn) error) error {
+	return w.r.once(ctx, func(c *conn) error {
+		err := fn(c)
+		var answer *imapconn.ServerError
+		switch {
+		case err == nil, errors.Is(err, ErrNoFolder), !errors.As(err, &answer):
+			return err
+		case answer.Kind == imap.StatusResponseTypeBye, answer.Code == imap.ResponseCodeUnavailable:
+			return err
+		}
+		return &Refusal{Code: answer.Code, Text: answer.Text, err: err}
+	})
+}
+
 // selectFolder opens a folder for changes. If validity is not zero and the
 // folder's UIDVALIDITY differs from it, it returns ErrRenumbered.
 func (c *conn) selectFolder(name string, validity uint32) (*imap.SelectData, error) {
@@ -76,7 +112,7 @@ func (w *Writer) SetFlags(ctx context.Context, folder string, validity uint32, u
 	if len(uids) == 0 || len(add)+len(remove) == 0 {
 		return nil
 	}
-	return w.r.once(ctx, func(c *conn) error {
+	return w.change(ctx, func(c *conn) error {
 		if _, err := c.selectFolder(folder, validity); err != nil {
 			return err
 		}
@@ -116,7 +152,7 @@ func (w *Writer) Move(ctx context.Context, from string, validity uint32, uids []
 		return Moved{UIDs: map[uint32]uint32{}}, nil
 	}
 	var moved Moved
-	err := w.r.once(ctx, func(c *conn) error {
+	err := w.change(ctx, func(c *conn) error {
 		if _, err := c.selectFolder(from, validity); err != nil {
 			return err
 		}
@@ -198,7 +234,7 @@ func (w *Writer) Delete(ctx context.Context, folder string, validity uint32, uid
 	if len(uids) == 0 {
 		return nil
 	}
-	return w.r.once(ctx, func(c *conn) error {
+	return w.change(ctx, func(c *conn) error {
 		if _, err := c.selectFolder(folder, validity); err != nil {
 			return err
 		}
@@ -228,7 +264,7 @@ const appendChunk = 32 << 10
 // answer, and ends the connection, as imapconn.Conn.Do says.
 func (w *Writer) Append(ctx context.Context, folder string, flags []string, date time.Time, message []byte) (Appended, error) {
 	var out Appended
-	err := w.r.once(ctx, func(c *conn) error {
+	err := w.change(ctx, func(c *conn) error {
 		limit := w.r.commandTimeout
 		err := c.DoMoving("adding a message", func(more func(time.Duration)) error {
 			cmd := c.Client.Append(folder, int64(len(message)), &imap.AppendOptions{Flags: imapFlags(flags), Time: date})
@@ -297,7 +333,7 @@ func (w *Writer) Subscribe(ctx context.Context, name string, on bool) error {
 // folderCommand runs a command on a folder. With existing, a refusal
 // that says the folder is missing becomes ErrNoFolder.
 func (w *Writer) folderCommand(ctx context.Context, action string, existing bool, fn func(*imapclient.Client) error) error {
-	return w.r.once(ctx, func(c *conn) error {
+	return w.change(ctx, func(c *conn) error {
 		err := c.Do(action, func() error { return fn(c.Client) })
 		if existing {
 			return moveError(err)
