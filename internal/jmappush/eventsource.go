@@ -155,6 +155,21 @@ func parseEventID(id, account string) (map[string]string, bool) {
 	return states, true
 }
 
+// deviceMade returns when the device with the given name was given its
+// password, and false if there is no such device, or no telling.
+func deviceMade(ctx context.Context, a *jmap.Account, name string) (time.Time, bool) {
+	devices, err := a.Index.Devices(ctx)
+	if err != nil {
+		return time.Time{}, false
+	}
+	for _, d := range devices {
+		if d.Name == name {
+			return d.Created, true
+		}
+	}
+	return time.Time{}, false
+}
+
 // serveEvents is the event source.
 func (p *Pusher) serveEvents(w http.ResponseWriter, r *http.Request, u *jmap.User) {
 	params, err := readEventParams(r)
@@ -182,6 +197,17 @@ func (p *Pusher) serveEvents(w http.ResponseWriter, r *http.Request, u *jmap.Use
 		p.logFailure(ctx, "reading the index for an event stream failed", "account", a.Name, "error", err)
 		http.Error(w, "the server could not read the index", http.StatusInternalServerError)
 		return
+	}
+	// The device as it is now. A stream is told nothing more once its
+	// device has been removed, or removed and made again under its name.
+	made, ok := deviceMade(ctx, a, u.Device())
+	if !ok {
+		http.Error(w, "sign-in required", http.StatusUnauthorized)
+		return
+	}
+	signedIn := func() bool {
+		now, ok := deviceMade(ctx, a, u.Device())
+		return ok && now.Equal(made)
 	}
 	current := allTypes(states)
 	last := current
@@ -244,7 +270,7 @@ func (p *Pusher) serveEvents(w http.ResponseWriter, r *http.Request, u *jmap.Use
 		case <-ctx.Done():
 			return
 		case <-ping:
-			if !write(pingData) {
+			if !signedIn() || !write(pingData) {
 				return
 			}
 		case <-changed:
@@ -255,6 +281,9 @@ func (p *Pusher) serveEvents(w http.ResponseWriter, r *http.Request, u *jmap.Use
 			case <-time.After(p.merge):
 			}
 			changed = a.Index.Changed()
+			if !signedIn() {
+				return
+			}
 			states, err := a.Index.States(ctx)
 			if err != nil {
 				p.logFailure(ctx, "reading the index for an event stream failed", "account", a.Name, "error", err)

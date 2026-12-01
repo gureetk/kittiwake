@@ -33,13 +33,21 @@ var (
 	bodyProperties        = append(slices.Clone(defaultBodyProperties), "headers", "subParts")
 )
 
-// Limits on what is fetched from the server for one message.
+// Limits on what is fetched from the server for one message, and for one
+// call.
 const (
 	maxHeaderFetch  = 1 << 20  // a whole header block
 	maxValueFetch   = 16 << 20 // a text part, when the client sets no limit
 	previewFetch    = 16 << 10 // the start of the part a preview is made from
 	maxEmailsPerGet = 1000
 )
+
+// maxValuesPerGet is how much text one Email/get returns as body values,
+// over all its messages. It is all in memory until the answer has gone, and
+// a call may ask for every text part of a thousand messages. Values past
+// the limit come back cut short, or empty, and marked as truncated; a
+// client that wants the rest asks again for fewer messages. Tests lower it.
+var maxValuesPerGet int64 = 32 << 20
 
 type emailGetArgs struct {
 	getArgs
@@ -97,7 +105,7 @@ func emailGet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (any, error
 	if err != nil {
 		return nil, err
 	}
-	g := &getter{ctx: ctx, src: src, args: &args, props: props, partProps: partProps, boxes: make(map[string]store.Mailbox)}
+	g := &getter{ctx: ctx, src: src, args: &args, props: props, partProps: partProps, boxes: make(map[string]store.Mailbox), values: maxValuesPerGet}
 	for _, b := range boxes {
 		g.boxes[b.ID] = b
 	}
@@ -148,6 +156,7 @@ type getter struct {
 	boxes     map[string]store.Mailbox
 	stale     bool  // the server and the index disagree somewhere
 	root      *part // the structure of the message being built
+	values    int64 // bytes of body values the call may still return
 }
 
 // indexed reports whether a header field is one the index keeps.
@@ -523,10 +532,19 @@ func (g *getter) bodyValues(e store.Email, root *part, text, htmlBody []*part) (
 	}
 	out := map[string]any{}
 	for _, p := range parts {
-		v, problem, truncated, err := g.content(e, p, g.args.MaxBodyValueBytes, limit)
+		if g.values <= 0 {
+			out[p.Section] = map[string]any{"value": "", "isEncodingProblem": false, "isTruncated": p.Size > 0}
+			continue
+		}
+		max := g.args.MaxBodyValueBytes
+		if max <= 0 || int64(max) > g.values {
+			max = int(g.values)
+		}
+		v, problem, truncated, err := g.content(e, p, max, min(limit, g.values*4+1024))
 		if err != nil {
 			return nil, err
 		}
+		g.values -= int64(len(v))
 		out[p.Section] = map[string]any{"value": v, "isEncodingProblem": problem, "isTruncated": truncated}
 	}
 	return out, nil

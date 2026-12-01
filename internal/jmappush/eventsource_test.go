@@ -302,3 +302,35 @@ func TestEventSourceEndsWithThePusher(t *testing.T) {
 	f.stop()
 	s.waitEnd()
 }
+
+// Removing a device ends what it is told: its streams end at the next
+// thing they would have said, without saying it. Other devices hear on.
+func TestEventSourceEndsWithItsDevice(t *testing.T) {
+	f := newFixture(t, options{})
+	quiet := f.open("phone", "types=*&closeafter=no&ping=0", "")
+	pinged := f.open("phone", "types=Identity&closeafter=no&ping=1", "")
+	other := f.open("tablet", "types=Email&closeafter=no&ping=0", "")
+	if e := pinged.next(); e.name != "ping" {
+		t.Fatalf("event %+v", e)
+	}
+	if err := f.idx.RemoveDevice(context.Background(), "phone"); err != nil {
+		t.Fatal(err)
+	}
+	// A device made again under the name is another device, with another
+	// password. When a device was made is kept to the second.
+	time.Sleep(1100 * time.Millisecond)
+	if _, err := f.idx.AddDevice(context.Background(), "phone"); err != nil {
+		t.Fatal(err)
+	}
+	pinged.waitEnd()
+	f.deliver()
+	quiet.waitEnd()
+	for _, s := range []*eventStream{quiet, pinged} {
+		select {
+		case e := <-s.events:
+			t.Errorf("a removed device was told %+v", e)
+		default:
+		}
+	}
+	f.stateEvent(other.next(), map[string]string{"Email": f.states().Email})
+}
