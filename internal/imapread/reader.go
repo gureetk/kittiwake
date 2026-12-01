@@ -141,7 +141,9 @@ func (r *Reader) Close() {
 
 // with runs fn on a connection. A connection that was kept from earlier
 // work may have been dropped by the server in the meantime; if fn fails
-// because of that, it is run once more on a new connection.
+// because of that, it is run once more on a new connection. That is only
+// right for work that can be done twice without harm, which reading can;
+// changes go through once.
 func (r *Reader) with(ctx context.Context, fn func(*conn) error) error {
 	for attempt := 0; ; attempt++ {
 		c, reused, err := r.get(ctx)
@@ -154,6 +156,38 @@ func (r *Reader) with(ctx context.Context, fn func(*conn) error) error {
 		if err != nil && broken && reused && attempt == 0 && ctx.Err() == nil {
 			continue
 		}
+		return err
+	}
+}
+
+// once runs fn on a connection, and never a second time. It is for
+// changes to the mailbox: a command whose answer was lost may have been
+// carried out all the same, and sending it again would add a message
+// twice, or copy one twice.
+//
+// A connection kept from earlier work is therefore checked first, with a
+// command that changes nothing. One that the server has dropped in the
+// meantime then costs a new connection and not the change.
+func (r *Reader) once(ctx context.Context, fn func(*conn) error) error {
+	for {
+		c, reused, err := r.get(ctx)
+		if err != nil {
+			return err
+		}
+		if reused {
+			err := c.Do("checking the connection", func() error { return c.Client.Noop().Wait() })
+			if err != nil {
+				// Every kept connection that fails the check is thrown
+				// away, so this comes to an end with a new one.
+				r.put(c, true)
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				continue
+			}
+		}
+		err = fn(c)
+		r.put(c, c.Closed())
 		return err
 	}
 }

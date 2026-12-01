@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"mime"
 	"net"
+	"sync/atomic"
 	"time"
 
 	"github.com/emersion/go-imap/v2"
@@ -53,6 +54,12 @@ type Conn struct {
 
 	conn    net.Conn
 	timeout time.Duration
+
+	// spoiled is set once the connection must not be used again: it was
+	// cut, or an exchange on it ended in something other than an answer
+	// from the server, which leaves no telling what the server expects
+	// next.
+	spoiled atomic.Bool
 }
 
 // Dial connects and completes the TLS handshake, so that nothing, the
@@ -149,10 +156,17 @@ func (c *Conn) Close() error { return c.Client.Close() }
 
 // Cut closes the connection beneath the client, as a network failure would.
 // A call waiting on the server then fails at once.
-func (c *Conn) Cut() { c.conn.Close() }
+func (c *Conn) Cut() {
+	c.spoiled.Store(true)
+	c.conn.Close()
+}
 
-// Closed reports whether the connection has ended.
+// Closed reports whether the connection has ended, or must not be used
+// again.
 func (c *Conn) Closed() bool {
+	if c.spoiled.Load() {
+		return true
+	}
 	select {
 	case <-c.Client.Closed():
 		return true
@@ -164,11 +178,36 @@ func (c *Conn) Closed() bool {
 // Do runs one exchange with the server under the time limit. The client
 // library waits without limit for an answer that never starts, so when time
 // runs out Do closes the connection, which makes the pending call fail.
+//
+// An exchange that ends in anything but the server's answer, be it OK, NO
+// or BAD, leaves no telling what the server expects next, so the connection
+// is cut and Closed reports true from then on.
 func (c *Conn) Do(action string, fn func() error) error {
-	watchdog := time.AfterFunc(c.timeout, c.Cut)
-	err := fn()
-	if !watchdog.Stop() {
-		return fmt.Errorf("%w within %s while %s", ErrNoAnswer, c.timeout, action)
+	return c.DoMoving(action, func(func(time.Duration)) error { return fn() })
+}
+
+// DoMoving is Do for an exchange that moves a lot of data, such as adding a
+// message or listing a large folder. fn calls more whenever some of it has
+// gone through, with how long the rest may take from then on, so that a
+// slow line is not cut off while it is still moving.
+func (c *Conn) DoMoving(action string, fn func(more func(time.Duration)) error) error {
+	var timedOut atomic.Bool
+	limit := c.timeout
+	watchdog := time.AfterFunc(limit, func() {
+		timedOut.Store(true)
+		c.Cut()
+	})
+	err := fn(func(d time.Duration) {
+		// A watchdog that has gone off stays gone off: Stop reports false,
+		// and Reset is not reached.
+		if watchdog.Stop() {
+			limit = d
+			watchdog.Reset(d)
+		}
+	})
+	watchdog.Stop()
+	if timedOut.Load() {
+		return fmt.Errorf("%w within %s while %s", ErrNoAnswer, limit, action)
 	}
 	if err == nil {
 		return nil
@@ -188,6 +227,7 @@ func (c *Conn) Do(action string, fn func() error) error {
 	case c.gone():
 		return c.lost()
 	default:
+		c.Cut()
 		return fmt.Errorf("%s: %w", action, err)
 	}
 }
