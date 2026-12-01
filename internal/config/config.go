@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -29,7 +30,53 @@ const maxSecretSize = 4096
 // Config is the content of the configuration file.
 type Config struct {
 	Push     Push      `toml:"push"`
+	JMAP     *JMAP     `toml:"jmap"`
 	Accounts []Account `toml:"account"`
+}
+
+// JMAP configures the JMAP server, which serves every account that has an
+// [account.jmap] section. It is nil when the file has no [jmap] section.
+type JMAP struct {
+	// Listen is the address to listen on, as host:port, for plain HTTP. A
+	// reverse proxy that serves TLS goes in front: JMAP clients refuse a
+	// server without TLS.
+	Listen string `toml:"listen"`
+
+	// PublicURL is how clients reach the server through that proxy, as an
+	// https:// address.
+	PublicURL string `toml:"public_url"`
+
+	// Index is the index file. It is made if it does not exist, and can be
+	// deleted at any time to be built again from the mailbox.
+	Index string `toml:"index"`
+
+	// IndexKeyFile and IndexKeyEnv say where the key that encrypts the
+	// index is kept: a file holding it alone on one line, or an environment
+	// variable. Exactly one of them must be set.
+	IndexKeyFile string `toml:"index_key_file"`
+	IndexKeyEnv  string `toml:"index_key_env"`
+}
+
+// AccountJMAP configures JMAP for an account.
+type AccountJMAP struct {
+	// Enabled switches the mode off when false. A section without it
+	// counts as switched on.
+	Enabled *bool `toml:"enabled"`
+
+	// Name is the name shown with the account's address, as the sender of
+	// its mail. It may be left out.
+	Name string `toml:"name"`
+}
+
+// JMAPEnabled reports whether the account is served over JMAP.
+func (a Account) JMAPEnabled() bool {
+	return a.JMAP != nil && (a.JMAP.Enabled == nil || *a.JMAP.Enabled)
+}
+
+// IndexKey returns the index key as it is written, reading it from its
+// source on every call. Errors never contain any part of it.
+func (j JMAP) IndexKey() (string, error) {
+	return readSecret(j.IndexKeyFile, j.IndexKeyEnv)
 }
 
 // Push holds what all outgoing push messages have in common.
@@ -70,6 +117,10 @@ type Account struct {
 	// Notify configures notifications. It is nil when the account has no
 	// [account.notify] section.
 	Notify *Notify `toml:"notify"`
+
+	// JMAP serves the account over JMAP. It is nil when the account has no
+	// [account.jmap] section.
+	JMAP *AccountJMAP `toml:"jmap"`
 }
 
 // Wake configures wake signals for an account: a push with no content, sent
@@ -160,6 +211,10 @@ func Load(path string) (*Config, error) {
 			beside(&acct.Notify.TokenFile)
 		}
 	}
+	if cfg.JMAP != nil {
+		beside(&cfg.JMAP.Index)
+		beside(&cfg.JMAP.IndexKeyFile)
+	}
 	return cfg, nil
 }
 
@@ -201,6 +256,20 @@ func (c *Config) check() error {
 	}
 
 	var errs []error
+	jmapAccounts := 0
+	for _, a := range c.Accounts {
+		if a.JMAPEnabled() {
+			jmapAccounts++
+		}
+	}
+	switch {
+	case c.JMAP != nil:
+		for _, err := range c.JMAP.check() {
+			errs = append(errs, fmt.Errorf("jmap: %w", err))
+		}
+	case jmapAccounts > 0:
+		errs = append(errs, errors.New("an account has [account.jmap] but there is no [jmap] section saying where to listen"))
+	}
 	for _, host := range c.Push.AllowedHosts {
 		if _, err := push.ParseHost(host); err != nil {
 			errs = append(errs, fmt.Errorf("push: allowed_hosts: %w", err))
@@ -307,6 +376,30 @@ func (a *Account) check() []error {
 		seen[folder] = true
 	}
 
+	return errs
+}
+
+// check validates the JMAP server's settings.
+func (j *JMAP) check() []error {
+	var errs []error
+	if j.Listen == "" {
+		errs = append(errs, errors.New("listen is required, as host:port"))
+	} else if host, port, err := net.SplitHostPort(j.Listen); err != nil {
+		errs = append(errs, fmt.Errorf("listen: %q is not host:port", j.Listen))
+	} else if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+		errs = append(errs, fmt.Errorf("listen: %q has no valid port", j.Listen))
+	} else if hasControlChar(host) {
+		errs = append(errs, errors.New("listen contains a control character"))
+	}
+	if u, err := url.Parse(j.PublicURL); j.PublicURL == "" || err != nil || u.Scheme != "https" || u.Host == "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+		errs = append(errs, errors.New("public_url is required: the https:// address clients reach the server at, through the reverse proxy"))
+	}
+	if j.Index == "" {
+		errs = append(errs, errors.New("index is required: the file the index of the mailbox is kept in"))
+	}
+	if err := checkSecretSource("index_key", j.IndexKeyFile, j.IndexKeyEnv); err != nil {
+		errs = append(errs, err)
+	}
 	return errs
 }
 
@@ -454,6 +547,13 @@ func (c *Config) Warnings() []string {
 	var warnings []string
 	if runtime.GOOS == "windows" {
 		return warnings // file modes there say nothing about who can read a file
+	}
+	if c.JMAP != nil && c.JMAP.IndexKeyFile != "" {
+		if info, err := os.Stat(c.JMAP.IndexKeyFile); err == nil && info.Mode().Perm()&0o004 != 0 {
+			warnings = append(warnings, fmt.Sprintf(
+				"jmap: %s can be read by every user on this machine (mode %04o); chmod 600 is safer",
+				c.JMAP.IndexKeyFile, info.Mode().Perm()))
+		}
 	}
 	for _, acct := range c.Accounts {
 		files := []string{acct.PasswordFile}

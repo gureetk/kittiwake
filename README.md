@@ -69,7 +69,7 @@ Wake and Notify need only the first two parts, and open no listening port.
 - [x] **1. Core watcher.** Config loading, IMAP login, IDLE with keepalive and reconnect.
 - [x] **2. Wake mode.** Push sender with a host allowlist; wake signals.
 - [x] **3. Notify mode.** ntfy notifications with three levels of detail.
-- [ ] **4. JMAP: read.** Session, folders, message lists and bodies, attachments.
+- [x] **4. JMAP: read.** Session, folders, message lists and bodies, attachments.
 - [ ] **5. JMAP: sync and push.** Incremental changes, encrypted push subscriptions, EventSource.
 - [ ] **6. JMAP: write.** Flags, moves, deletes, drafts, folder management.
 - [ ] **7. JMAP: send.** Submission through the provider's SMTP, identities, Sent copies.
@@ -195,9 +195,37 @@ The default says only that mail has arrived, and there is a reason for that. Wha
 A few more things to know:
 
 - A sender's name is whatever the sender wrote. As in any mail app, it is not proof of who sent the message.
-- Names and subjects written in UTF-8, ISO-8859-1, ISO-8859-15 or Windows-1252 are shown. One written in another character set is left out for now, and the notification falls back to the sender's address or to "New mail".
+- Names and subjects are shown in whatever character set they were written in. One in a set Kittiwake does not know is left out, and the notification falls back to the sender's address or to "New mail".
 - Kittiwake asks the push server not to pass a notification on to Google's Firebase. A server you run yourself only does that if you have set it up to. On ntfy.sh, which does, the ntfy app from Google Play then shows notifications late unless instant delivery is switched on in the app. The app from F-Droid always delivers that way.
 - With Wake mode on as well, a mail app that shows notifications of its own will give you two for each message.
+
+### JMAP mode
+
+JMAP mode serves the mailbox to a JMAP mail app, such as [Sterna Mail](https://zff.dev/emon/sterna-mail) with a JMAP account. For now the app can read: folders, message lists, search, messages with their attachments, and threads. Changes made elsewhere show up within a minute, and new mail in a watched folder within seconds. Push to the app, and marking, moving, deleting and sending, come in the next steps of the roadmap.
+
+JMAP mode listens for plain HTTP on your network. It needs a reverse proxy in front that serves TLS, because JMAP apps refuse a server without it.
+
+1. Add a `[jmap]` section to `kittiwake.toml` with the address to listen on, the `https://` address your proxy serves it at, and where to keep the index and its key, and an `[account.jmap]` section under the account (see [Configuration](#configuration)).
+2. Make the key the index is encrypted with:
+
+   ```sh
+   ./kittiwake -config kittiwake.toml key generate
+   ```
+
+3. Make a password for each device that will sign in:
+
+   ```sh
+   ./kittiwake -config kittiwake.toml device add personal phone
+   ```
+
+   It is printed once and not kept, only a hash of it. Each device gets its own, and `device remove personal phone` takes one away without touching the others or the mailbox. `device list personal` shows them.
+4. Point the proxy at the `listen` address and start Kittiwake. On the first start it reads the whole mailbox into the index, which takes a while for a large one.
+5. In the app, add a JMAP account with the proxy's address as the server, the mailbox address as the username, and the device password.
+
+- The index holds which message is where, its header fields and a summary of its structure, never the messages themselves. Folder names, header fields and the summaries are encrypted with the key. A copy of the index file, in a backup for instance, gives none of them away, but the key is on the same machine, so this does not protect against someone who controls it.
+- The index can be deleted at any time while Kittiwake is stopped. It is built again from the mailbox, and apps then start over with it.
+- Keep the key file private (`chmod 600`). Without it the index cannot be read; delete the index and make a new key if it is lost.
+- Kittiwake never changes the mailbox in this mode yet: folders are opened read-only and reading a message leaves it unread.
 
 ## Configuration
 
@@ -233,6 +261,23 @@ Configuration is a single TOML file. [`kittiwake.example.toml`](kittiwake.exampl
 | `content` | How much of a message a notification shows: `"none"` (the default), `"sender"` or `"sender+subject"` |
 | `enabled` | Set to `false` to switch the mode off without removing the section |
 
+`[account.jmap]` serves the account above it over JMAP. It needs a `[jmap]` section.
+
+| Setting | Meaning |
+| --- | --- |
+| `name` | The name shown with the account's address as the sender of its mail. Optional |
+| `enabled` | Set to `false` to switch the mode off without removing the section |
+
+`[jmap]` sets up the JMAP server, which serves every account with an `[account.jmap]` section.
+
+| Setting | Meaning |
+| --- | --- |
+| `listen` | The address to listen on as `host:port`, for plain HTTP from your reverse proxy |
+| `public_url` | The `https://` address apps reach the server at through the proxy. The addresses Kittiwake hands to apps are made from it |
+| `index` | The index file, with a relative path treated like `password_file`. It is made if it does not exist |
+| `index_key_file` | A file holding the index key alone on one line, made with `kittiwake key generate` |
+| `index_key_env` | The name of an environment variable holding the key, as an alternative to `index_key_file`. `kittiwake key generate` then prints a new key |
+
 `[push]` governs every push message Kittiwake sends.
 
 | Setting | Meaning |
@@ -241,35 +286,7 @@ Configuration is a single TOML file. [`kittiwake.example.toml`](kittiwake.exampl
 
 Secrets are read from files or environment variables, never written in the config itself. A setting Kittiwake does not recognise is an error, so a typing mistake cannot pass unnoticed.
 
-JMAP mode will add settings of its own. This sketch shows the intended shape with all three modes, and the parts that do not exist yet will change before the first release:
-
-```toml
-[push]
-# Hosts Kittiwake may post to. Anything else is refused.
-allowed_hosts = ["ntfy.example.org"]
-
-[[account]]
-name = "personal"
-imap = "imap.example.org:993"
-smtp = "smtp.example.org:465"
-username = "me@example.org"
-password_file = "/etc/kittiwake/personal.pass"
-watch = ["INBOX"]
-
-  [account.wake]
-  enabled = true
-  url_file = "/etc/kittiwake/personal.wake-url"
-
-  [account.notify]
-  enabled = false
-  url_file = "/etc/kittiwake/personal.ntfy-url"
-  content = "none"        # none | sender | sender+subject
-
-  [account.jmap]
-  enabled = false
-  listen = "192.0.2.10:8080"
-  public_url = "https://kittiwake.example.org"
-```
+Sending, in a later step, will add an `smtp` setting to `[[account]]`.
 
 ## Security
 
@@ -279,7 +296,8 @@ Kittiwake holds the credentials for your mailbox, and in JMAP mode all of your m
 - Use an app-specific password for the mailbox where your provider offers one.
 - A wake address is a secret. Anyone who has it can make your phone check for mail, though they cannot read anything.
 - The address of a notification topic is a secret too, unless the push server limits who may subscribe. Anyone who has it can read the notifications, and what they show is up to the `content` setting.
-- Do not expose JMAP mode to the internet.
+- Do not expose JMAP mode to the internet. Apps sign in with a device password, never the mailbox password, and failed sign-ins are limited, but the server is meant for your own network.
+- The index key is a secret. With it and a copy of the index, the header fields of your mail can be read.
 
 ## Non-goals
 
