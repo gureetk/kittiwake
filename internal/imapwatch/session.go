@@ -3,12 +3,10 @@ package imapwatch
 import (
 	"cmp"
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"math"
 	"mime"
-	"net"
 	"slices"
 	"strings"
 	"sync"
@@ -16,7 +14,8 @@ import (
 
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
-	"github.com/emersion/go-sasl"
+
+	"github.com/gureetk/kittiwake/internal/imapconn"
 )
 
 // maxBatch bounds how many UIDs one event carries. A search result arrives
@@ -27,8 +26,8 @@ const maxBatch = 10000
 // session is one connection to the server, from dial to disconnect.
 type session struct {
 	w      *Watcher
-	conn   net.Conn
-	client *imapclient.Client
+	c      *imapconn.Conn
+	client *imapclient.Client // c.Client
 
 	// grew is signalled when the server reports that the folder holds more
 	// messages than before.
@@ -46,18 +45,22 @@ func (w *Watcher) session(ctx context.Context) (uptime time.Duration, err error)
 		return 0, persistent(fmt.Errorf("reading the password: %w", err))
 	}
 
-	conn, err := w.dial(ctx)
-	if err != nil {
-		return 0, err
-	}
-	s := &session{w: w, conn: conn, grew: make(chan struct{}, 1)}
-	s.client = imapclient.New(conn, &imapclient.Options{
-		UnilateralDataHandler: &imapclient.UnilateralDataHandler{
+	s := &session{w: w, grew: make(chan struct{}, 1)}
+	c, err := imapconn.Dial(ctx, imapconn.Options{
+		Addr:           w.opts.Addr,
+		DialTimeout:    w.dialTimeout,
+		CommandTimeout: w.commandTimeout,
+		Handler: &imapclient.UnilateralDataHandler{
 			Mailbox: s.onMailbox,
 			Expunge: s.onExpunge,
 		},
 		WordDecoder: &mime.WordDecoder{CharsetReader: charsetReader},
+		TLSConfig:   w.opts.TLSConfig,
 	})
+	if err != nil {
+		return 0, err
+	}
+	s.c, s.client = c, c.Client
 	defer s.client.Close()
 
 	// On shutdown the session gets a moment to log out. After that the
@@ -73,12 +76,12 @@ func (w *Watcher) session(ctx context.Context) (uptime time.Duration, err error)
 		select {
 		case <-done:
 		case <-time.After(w.shutdownGrace):
-			conn.Close()
+			s.c.Cut()
 		}
 	}()
 
-	defer s.bye()
-	if err := s.login(password); err != nil {
+	defer s.c.Logout()
+	if err := s.c.Login(w.opts.Username, password); err != nil {
 		return 0, err
 	}
 	if err := s.open(); err != nil {
@@ -89,77 +92,17 @@ func (w *Watcher) session(ctx context.Context) (uptime time.Duration, err error)
 	return time.Since(started), err
 }
 
-// dial connects and completes the TLS handshake, so that nothing, the
-// password least of all, is ever sent to a server that has not proved who
-// it is.
-func (w *Watcher) dial(ctx context.Context) (net.Conn, error) {
-	cfg := &tls.Config{}
-	if w.opts.TLSConfig != nil {
-		cfg = w.opts.TLSConfig.Clone()
-	}
-	if cfg.ServerName == "" {
-		cfg.ServerName = w.host
-	}
-	if cfg.MinVersion == 0 {
-		cfg.MinVersion = tls.VersionTLS12
-	}
-	if cfg.NextProtos == nil {
-		cfg.NextProtos = []string{"imap"}
-	}
-
-	ctx, cancel := context.WithTimeout(ctx, w.dialTimeout)
-	defer cancel()
-	dialer := tls.Dialer{Config: cfg}
-	conn, err := dialer.DialContext(ctx, "tcp", w.opts.Addr)
-	if err != nil {
-		var notTLS tls.RecordHeaderError
-		if errors.As(err, &notTLS) {
-			return nil, persistent(fmt.Errorf("%s did not answer with TLS; Kittiwake needs a port that starts with TLS, usually 993", w.opts.Addr))
-		}
-		return nil, fmt.Errorf("connecting: %w", err)
-	}
-	return conn, nil
-}
-
-// login waits for the server's greeting and authenticates.
-func (s *session) login(password string) error {
-	if err := s.do("waiting for the greeting", s.client.WaitGreeting); err != nil {
-		return err
-	}
-	if s.client.State() == imap.ConnStateAuthenticated {
-		return nil // the server already knows who is connecting
-	}
-
-	caps, err := s.caps()
-	if err != nil {
-		return err
-	}
-	username := s.w.opts.Username
-	switch {
-	case caps.Has(imap.AuthCap(sasl.Plain)):
-		return s.do("logging in", func() error {
-			return s.client.Authenticate(sasl.NewPlainClient("", username, password))
-		})
-	case !caps.Has(imap.CapLoginDisabled):
-		return s.do("logging in", func() error {
-			return s.client.Login(username, password).Wait()
-		})
-	default:
-		return persistent(errors.New("the server offers no way to log in that Kittiwake supports (PLAIN or LOGIN)"))
-	}
-}
-
 // open selects the folder read-only and works out where to resume.
 func (s *session) open() error {
 	w := s.w
 
 	// Asked again here because a server may list more once logged in.
-	caps, err := s.caps()
+	caps, err := s.c.Caps()
 	if err != nil {
 		return err
 	}
 	if !caps.Has(imap.CapIdle) {
-		return persistent(errors.New("the server does not support IDLE, which Kittiwake needs to hear about new mail"))
+		return imapconn.Persistent(errors.New("the server does not support IDLE, which Kittiwake needs to hear about new mail"))
 	}
 
 	var data *imap.SelectData
@@ -295,16 +238,16 @@ func (s *session) describe(uids []uint32) ([]Message, error) {
 		fetched, err = s.client.Fetch(set, &imap.FetchOptions{UID: true, Envelope: true}).Collect()
 		return err
 	})
-	var refused *serverError
+	var refused *imapconn.ServerError
 	switch {
 	case err == nil:
-	case errors.As(err, &refused) && refused.kind != imap.StatusResponseTypeBye:
+	case errors.As(err, &refused) && refused.Kind != imap.StatusResponseTypeBye:
 		s.w.log.Warn("the server would not say who new mail is from, so it is reported without that", "error", err)
-		if refused.text != "" {
-			s.w.log.Debug("server response", "text", refused.text)
+		if refused.Text != "" {
+			s.w.log.Debug("server response", "text", refused.Text)
 		}
 		return nil, nil
-	case refused != nil || errors.Is(err, errNoAnswer):
+	case refused != nil || errors.Is(err, imapconn.ErrNoAnswer):
 		return nil, err
 	default:
 		// What is left comes from the client library, which was reading
@@ -473,18 +416,6 @@ func (s *session) signal() {
 	}
 }
 
-// caps returns the server's capabilities, asking for them if need be.
-func (s *session) caps() (imap.CapSet, error) {
-	var caps imap.CapSet
-	err := s.do("reading the server's capabilities", func() error {
-		if caps = s.client.Caps(); caps == nil {
-			return errors.New("the server did not list any")
-		}
-		return nil
-	})
-	return caps, err
-}
-
 func capList(caps imap.CapSet) string {
 	names := make([]string, 0, len(caps))
 	for c := range caps {
@@ -494,93 +425,5 @@ func capList(caps imap.CapSet) string {
 	return strings.Join(names, " ")
 }
 
-// bye logs out if the connection is still up. It is a courtesy to the
-// server, and nothing depends on it working.
-func (s *session) bye() {
-	if s.closed() {
-		return
-	}
-	_ = s.do("logging out", s.client.Logout().Wait)
-}
-
-func (s *session) closed() bool {
-	select {
-	case <-s.client.Closed():
-		return true
-	default:
-		return false
-	}
-}
-
-// do runs one exchange with the server under a time limit. The client
-// library waits without limit for an answer that never starts, so when time
-// runs out do closes the connection, which makes the pending call fail.
-func (s *session) do(action string, fn func() error) error {
-	timeout := s.w.commandTimeout
-	watchdog := time.AfterFunc(timeout, func() { s.conn.Close() })
-	err := fn()
-	if !watchdog.Stop() {
-		return fmt.Errorf("%w within %s while %s", errNoAnswer, timeout, action)
-	}
-	if err == nil {
-		return nil
-	}
-
-	var refused *imap.Error
-	switch {
-	case errors.As(err, &refused):
-		answer := &serverError{action: action, kind: refused.Type, code: refused.Code, text: refused.Text}
-		// NO and BAD mean the server understood and declined. Asking again
-		// straight away will not change that, unless it says the cause is
-		// temporary.
-		if refused.Type != imap.StatusResponseTypeBye && refused.Code != imap.ResponseCodeUnavailable {
-			return persistent(answer)
-		}
-		return answer
-	case s.gone():
-		return s.lost()
-	default:
-		return fmt.Errorf("%s: %w", action, err)
-	}
-}
-
-// errNoAnswer starts the error for a server that took too long to answer.
-var errNoAnswer = errors.New("no answer from the server")
-
-// gone reports whether the connection has ended. An exchange can fail an
-// instant before the client library marks its connection as closed, so gone
-// allows a moment for that.
-func (s *session) gone() bool {
-	select {
-	case <-s.client.Closed():
-		return true
-	case <-time.After(time.Second):
-		return false
-	}
-}
-
-// lost says why the connection ended. The client library only reveals the
-// reason when it is closed.
-func (s *session) lost() error {
-	if err := s.client.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
-		return fmt.Errorf("connection lost: %w", err)
-	}
-	return errors.New("the server closed the connection")
-}
-
-// serverError is the server refusing a command. Its message leaves out the
-// server's free-text explanation, which is kept for the debug log.
-type serverError struct {
-	action string
-	kind   imap.StatusResponseType
-	code   imap.ResponseCode
-	text   string
-}
-
-func (e *serverError) Error() string {
-	answer := string(e.kind)
-	if e.code != "" {
-		answer += " [" + string(e.code) + "]"
-	}
-	return fmt.Sprintf("the server answered %s while %s", answer, e.action)
-}
+// do runs one exchange with the server under the time limit.
+func (s *session) do(action string, fn func() error) error { return s.c.Do(action, fn) }

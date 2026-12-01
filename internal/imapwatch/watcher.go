@@ -21,6 +21,8 @@ import (
 	"time"
 
 	"github.com/emersion/go-imap/v2"
+
+	"github.com/gureetk/kittiwake/internal/imapconn"
 )
 
 // Timing defaults.
@@ -163,7 +165,6 @@ type Options struct {
 // A Watcher watches one folder of one account.
 type Watcher struct {
 	opts Options
-	host string
 	log  *slog.Logger
 
 	idleRefresh    time.Duration
@@ -209,7 +210,6 @@ func New(opts Options) (*Watcher, error) {
 	}
 	return &Watcher{
 		opts:           opts,
-		host:           host,
 		log:            logger.With("account", opts.Account, "folder", opts.Folder),
 		idleRefresh:    defaultIdleRefresh,
 		commandTimeout: defaultCommandTimeout,
@@ -260,9 +260,9 @@ func (w *Watcher) logFailure(err error, uptime, delay time.Duration) {
 
 	// The server's own wording can help with a refused login, but it is free
 	// text that may name the mailbox, so it stays out of normal logs.
-	var refused *serverError
-	if errors.As(err, &refused) && refused.text != "" {
-		w.log.Debug("server response", "text", refused.text)
+	var refused *imapconn.ServerError
+	if errors.As(err, &refused) && refused.Text != "" {
+		w.log.Debug("server response", "text", refused.Text)
 	}
 }
 

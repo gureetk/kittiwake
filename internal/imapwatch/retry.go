@@ -1,9 +1,10 @@
 package imapwatch
 
 import (
-	"errors"
 	"math/rand/v2"
 	"time"
+
+	"github.com/gureetk/kittiwake/internal/imapconn"
 )
 
 // retryPolicy decides how long to wait before connecting again.
@@ -69,15 +70,7 @@ func (s *retryState) next(persistent bool, uptime time.Duration) time.Duration {
 	return s.policy.jitter(delay)
 }
 
-// persistentError marks a failure that reconnecting will not fix by itself.
-type persistentError struct{ err error }
+// persistent marks a failure that reconnecting will not fix by itself.
+func persistent(err error) error { return imapconn.Persistent(err) }
 
-func (e *persistentError) Error() string { return e.err.Error() }
-func (e *persistentError) Unwrap() error { return e.err }
-
-func persistent(err error) error { return &persistentError{err} }
-
-func isPersistent(err error) bool {
-	var p *persistentError
-	return errors.As(err, &p)
-}
+func isPersistent(err error) bool { return imapconn.IsPersistent(err) }
