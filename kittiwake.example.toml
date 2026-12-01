@@ -91,4 +91,9 @@ watch = ["INBOX"]
   # section above. Each device signs in with a password of its own, made with:
   #   kittiwake -config kittiwake.toml device add personal phone
   # [account.jmap]
-  # name = "Your Name"   # shown as the sender with your address; optional
+  # name = "Your Name"   # shown as the sender with your addresses; optional
+  # # The addresses mail may be sent from, each an identity in the app. An
+  # # entry like "*@example.org" allows any address in that domain. Only the
+  # # mail provider knows which it accepts; list those it does. Defaults to
+  # # the username, if that is an address.
+  # addresses = ["me@example.org"]

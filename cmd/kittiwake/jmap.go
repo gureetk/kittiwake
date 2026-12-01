@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"strings"
 	"text/tabwriter"
 	"time"
 
@@ -90,9 +89,8 @@ func newJMAP(cfg *config.Config, sender *push.Sender, logger *slog.Logger) (*jma
 			return nil, fmt.Errorf("account %q: %w", acct.Name, err)
 		}
 		svc.syncers[acct.Name] = syncer
-		email := ""
-		if strings.Contains(acct.Username, "@") {
-			email = acct.Username
+		if err := idx.SyncIdentities(context.Background(), acct.JMAP.Addresses, acct.JMAP.Name); err != nil {
+			return nil, fmt.Errorf("account %q: identities: %w", acct.Name, err)
 		}
 		accounts = append(accounts, &jmap.Account{
 			Name: acct.Name, Username: acct.Username, Index: idx,
@@ -100,7 +98,7 @@ func newJMAP(cfg *config.Config, sender *push.Sender, logger *slog.Logger) (*jma
 			Data: &jmapmail.Source{
 				Index: idx, Reader: reader, Writer: imapread.NewWriter(reader),
 				Stale: syncer.Trigger, Changed: syncer.TriggerFolder, SyncFolders: syncer.SyncFolders,
-				Name: acct.JMAP.Name, Email: email,
+				Addresses: acct.JMAP.Addresses,
 			},
 		})
 	}

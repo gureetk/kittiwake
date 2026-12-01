@@ -46,6 +46,31 @@ func TestParseJMAP(t *testing.T) {
 	}
 }
 
+func TestJMAPAddresses(t *testing.T) {
+	cfg, err := Parse([]byte(jmapSection + valid + "  [account.jmap]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Accounts[0].JMAP.Addresses; len(got) != 1 || got[0] != cfg.Accounts[0].Username {
+		t.Errorf("default addresses %q", got)
+	}
+	cfg, err = Parse([]byte(jmapSection + valid + "  [account.jmap]\n  addresses = [\"me@example.org\", \"*@example.net\"]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Accounts[0].JMAP.Addresses; len(got) != 2 || got[1] != "*@example.net" {
+		t.Errorf("addresses %q", got)
+	}
+	cfg, err = Parse([]byte(jmapSection + valid + "  [account.jmap]\n  addresses = []\n"))
+	if err != nil || len(cfg.Accounts[0].JMAP.Addresses) != 0 {
+		t.Errorf("no addresses: %v, %q", err, cfg.Accounts[0].JMAP.Addresses)
+	}
+	cfg, err = Parse([]byte(jmapSection + strings.Replace(valid, `username = "me@example.org"`, `username = "me"`, 1) + "  [account.jmap]\n"))
+	if err != nil || len(cfg.Accounts[0].JMAP.Addresses) != 0 {
+		t.Errorf("a username that is no address: %v, %q", err, cfg.Accounts[0].JMAP.Addresses)
+	}
+}
+
 func TestParseJMAPRejects(t *testing.T) {
 	tests := map[string]string{
 		"an account without the server": valid + "  [account.jmap]\n",
@@ -60,6 +85,12 @@ func TestParseJMAPRejects(t *testing.T) {
 		"two keys":                      jmapSection + `index_key_env = "KEY"` + "\n" + valid,
 		"an unknown setting":            jmapSection + "listener = \"x\"\n" + valid,
 		"an unknown account setting":    jmapSection + valid + "  [account.jmap]\n  identity = \"x\"\n",
+		"a name with a line break":      jmapSection + valid + "  [account.jmap]\n  name = \"Me\\nBcc: x\"\n",
+		"an address without a domain":   jmapSection + valid + "  [account.jmap]\n  addresses = [\"me@\"]\n",
+		"an address with a space":       jmapSection + valid + "  [account.jmap]\n  addresses = [\"me @example.org\"]\n",
+		"an address with brackets":      jmapSection + valid + "  [account.jmap]\n  addresses = [\"<me@example.org>\"]\n",
+		"a wildcard domain":             jmapSection + valid + "  [account.jmap]\n  addresses = [\"*@*.example.org\"]\n",
+		"an address twice":              jmapSection + valid + "  [account.jmap]\n  addresses = [\"me@example.org\", \"ME@example.org\"]\n",
 	}
 	for name, text := range tests {
 		if _, err := Parse([]byte(text)); err == nil {

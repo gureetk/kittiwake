@@ -217,6 +217,19 @@ func TestSealedColumnsAreNotInTheFile(t *testing.T) {
 	if _, err := a.AddUpload(ctx, "message/rfc822", []byte("Subject: needle upload\r\n\r\nneedle body\r\n")); err != nil {
 		t.Fatal(err)
 	}
+	if err := a.SyncIdentities(ctx, []string{"needle@example.org"}, "Needle Person"); err != nil {
+		t.Fatal(err)
+	}
+	needleName := "Needle Reply"
+	_, err = a.AddIdentity(ctx, Identity{
+		Name: "Needle Alias", Email: "needle-alias@example.org",
+		ReplyTo:       []EmailAddress{{Name: &needleName, Email: "needle-reply@example.org"}},
+		Bcc:           []EmailAddress{{Email: "needle-bcc@example.org"}},
+		TextSignature: "-- needle", HTMLSignature: "<p>needle</p>",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := st.db.Exec("PRAGMA wal_checkpoint(FULL)"); err != nil {
 		t.Fatal(err)
 	}

@@ -69,9 +69,16 @@ type AccountJMAP struct {
 	// counts as switched on.
 	Enabled *bool `toml:"enabled"`
 
-	// Name is the name shown with the account's address, as the sender of
-	// its mail. It may be left out.
+	// Name is the name shown with the account's addresses, as the sender
+	// of its mail. It may be left out.
 	Name string `toml:"name"`
+
+	// Addresses lists the addresses mail may be sent from, each of which
+	// becomes an identity. An entry of "*", "@" and a domain allows any
+	// address in that domain. It defaults to the username, when that is an
+	// address. Only the mail provider knows which addresses it accepts;
+	// list those it does.
+	Addresses []string `toml:"addresses"`
 }
 
 // JMAPEnabled reports whether the account is served over JMAP.
@@ -358,6 +365,12 @@ func (a *Account) check() []error {
 		}
 	}
 
+	if a.JMAPEnabled() {
+		for _, err := range a.JMAP.check(a.Username) {
+			errs = append(errs, fmt.Errorf("jmap: %w", err))
+		}
+	}
+
 	if a.Watch == nil {
 		a.Watch = []string{"INBOX"}
 	}
@@ -383,6 +396,41 @@ func (a *Account) check() []error {
 	}
 
 	return errs
+}
+
+// check validates an account's JMAP settings and fills in the addresses
+// when none are given.
+func (j *AccountJMAP) check(username string) []error {
+	var errs []error
+	if hasControlChar(j.Name) {
+		errs = append(errs, errors.New("name contains a control character"))
+	}
+	if j.Addresses == nil && strings.Contains(username, "@") {
+		j.Addresses = []string{username}
+	}
+	seen := map[string]bool{}
+	for _, addr := range j.Addresses {
+		key := strings.ToLower(addr)
+		switch {
+		case !validAddress(addr):
+			errs = append(errs, fmt.Errorf("addresses: %q is not an address", addr))
+		case seen[key]:
+			errs = append(errs, fmt.Errorf("addresses: %q is listed more than once", addr))
+		}
+		seen[key] = true
+	}
+	return errs
+}
+
+// validAddress reports whether s looks like an address, or like "*@" and a
+// domain: a local part, "@" and a domain, without spaces, controls or angle
+// brackets.
+func validAddress(s string) bool {
+	at := strings.LastIndexByte(s, '@')
+	if at <= 0 || at == len(s)-1 || len(s) > 254 || hasControlChar(s) {
+		return false
+	}
+	return !strings.ContainsAny(s, " <>") && !strings.Contains(s[at+1:], "*")
 }
 
 // check validates the JMAP server's settings.
