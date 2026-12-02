@@ -1,11 +1,20 @@
 package jmapmail
 
 import (
+	"context"
+	"encoding/base64"
+	"fmt"
+	"io"
 	"net/http"
 	"regexp"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/emersion/go-imap/v2"
+
+	"github.com/gureetk/kittiwake/internal/imapread"
+	"github.com/gureetk/kittiwake/internal/imaptest"
 )
 
 func TestMailboxGet(t *testing.T) {
@@ -464,5 +473,110 @@ func TestEmailGetOpensAFolderOnce(t *testing.T) {
 	// each of five messages.
 	if len(examines) > 2 || len(fetches) != 2*len(ids) {
 		t.Errorf("sent %v", sent)
+	}
+}
+
+// readFrom has the account read content from a scripted server from now
+// on, while changes still go to the fixture's server. The scripted server
+// knows the fixture's folders, and answers each fetch with fetch, given
+// the fetch's tag and the UID asked for; fetch returns false to hang up.
+func (f *fixture) readFrom(fetch func(c *imaptest.Conn, tag, uid string) bool) *imaptest.Scripted {
+	f.t.Helper()
+	srv := imaptest.NewScripted(f.t, func(c *imaptest.Conn) {
+		c.Send("* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN] ready")
+		for {
+			tag, name, args, ok := c.Command()
+			if !ok {
+				return
+			}
+			line := "OK done"
+			switch name {
+			case "AUTHENTICATE":
+				line = "OK [CAPABILITY IMAP4rev1] logged in"
+			case "EXAMINE":
+				box, _, err := f.idx.Folder(context.Background(), strings.Trim(args, `"`))
+				if err != nil || box == nil {
+					line = "NO [NONEXISTENT] no such folder"
+					break
+				}
+				c.Send("* 4 EXISTS", fmt.Sprintf("* OK [UIDVALIDITY %d] ok", box.UIDValidity), "* OK [UIDNEXT 99] ok")
+			case "UID FETCH":
+				uid, _, _ := strings.Cut(args, " ")
+				if !fetch(c, tag, uid) {
+					c.Close()
+					return
+				}
+				continue
+			}
+			c.Send(tag + " " + line)
+		}
+	})
+	reader, err := imapread.New(imapread.Options{
+		Account: "personal", Addr: srv.Addr(), Username: imaptest.Username,
+		Password: func() (string, error) { return imaptest.Password, nil }, TLSConfig: srv.TLSConfig(),
+	})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.t.Cleanup(reader.Close)
+	f.src.Reader = reader
+	return srv
+}
+
+// A part whose content stops partway, because the mail server went away,
+// is not passed off as the whole of it: not in a download, nor in a
+// message made with it.
+func TestAPartCutShortIsNotPassedOff(t *testing.T) {
+	f := newWritableFixture(t, imap.CapUIDPlus)
+	id := f.id("attachment")
+	orig := f.get(id, map[string]any{"properties": []string{"attachments"}})["attachments"].([]any)[0].(map[string]any)
+	encoded := base64.StdEncoding.EncodeToString(attachment)
+	broken := f.readFrom(func(c *imaptest.Conn, tag, uid string) bool {
+		c.Send(fmt.Sprintf("* 3 FETCH (UID %s BODY[2] {%d}", uid, len(encoded)), encoded[:16])
+		return false
+	})
+
+	req, _ := http.NewRequest("GET", f.http.URL+"/jmap/download/"+f.acct+"/"+partBlob(id, "2")+"/beach.png", nil)
+	req.SetBasicAuth(imaptest.Username, f.password)
+	res, err := http.DefaultClient.Do(req)
+	if err == nil {
+		body, err := io.ReadAll(res.Body)
+		res.Body.Close()
+		if err == nil && res.StatusCode == http.StatusOK {
+			t.Errorf("a download cut short ended as if whole: %q", body)
+		}
+	}
+
+	_, out := f.call("Email/set", map[string]any{"create": map[string]any{"k1": map[string]any{
+		"mailboxIds": map[string]bool{f.mailbox("Sent"): true},
+		"subject":    "Fwd: Photos",
+		"attachments": []map[string]any{
+			{"blobId": orig["blobId"], "type": orig["type"], "name": "forwarded.png"},
+		},
+	}}})
+	if created, _ := out["created"].(map[string]any); created["k1"] != nil {
+		t.Errorf("a message was made with a part cut short: %v", out)
+	}
+	if slices.Contains(f.imap.Commands(), "APPEND") {
+		t.Error("a message with a part cut short was added to the mailbox")
+	}
+	if broken.Count("UID FETCH") == 0 {
+		t.Error("the part was never asked for")
+	}
+}
+
+// Some servers answer a fetch of a message that has gone with an empty
+// section and then NO. That is not the message's text.
+func TestAnEmptySectionRefusedIsNotTheText(t *testing.T) {
+	f := newFixture(t)
+	id := f.id("plain")
+	f.get(id, map[string]any{"properties": []string{"textBody"}}) // the structure is kept
+	f.readFrom(func(c *imaptest.Conn, tag, uid string) bool {
+		c.Send(fmt.Sprintf("* 1 FETCH (UID %s BODY[] {0}", uid), ")", tag+" NO gone")
+		return true
+	})
+	name, out := f.call("Email/get", map[string]any{"ids": []string{id}, "properties": []string{"bodyValues"}, "fetchTextBodyValues": true})
+	if name == "Email/get" {
+		t.Errorf("the text of a message read as nothing: %v", out)
 	}
 }

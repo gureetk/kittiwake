@@ -147,8 +147,16 @@ func download(w http.ResponseWriter, r *http.Request, u *jmap.User) {
 	h.Set("Content-Type", contentType)
 	h.Set("Content-Disposition", contentDisposition(r.PathValue("name")))
 	h.Set("Content-Security-Policy", "default-src 'none'; sandbox")
-	if _, err := io.Copy(w, body); err != nil {
-		return // the client went away, or the server did; nothing more to say
+	_, err = io.Copy(w, body)
+	if err == nil {
+		err = body.Close()
+	}
+	if err != nil {
+		// The client went away, or the mail server did, or its answer did
+		// not end as it should have. Ending the answer as usual would pass
+		// off what was sent as the whole of the content, so the connection
+		// is broken off instead.
+		panic(http.ErrAbortHandler)
 	}
 }
 

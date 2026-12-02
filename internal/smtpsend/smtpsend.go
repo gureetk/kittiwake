@@ -314,8 +314,10 @@ func (s *Sender) Send(ctx context.Context, env Envelope, msg []byte) (*Sent, err
 		}
 		return nil, err
 	}
+	// A login that worked ends the pause as well as the count; see the
+	// same in imapread.
 	s.mu.Lock()
-	s.refusals = 0
+	s.refusals, s.refused, s.quietTill = 0, nil, time.Time{}
 	s.mu.Unlock()
 
 	sent, err := c.transaction(env, Canonical(msg), utf8Needed)

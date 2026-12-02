@@ -1,10 +1,12 @@
 package jmapmail
 
 import (
+	"errors"
 	"io"
 	"slices"
 	"strings"
 	"testing"
+	"testing/iotest"
 )
 
 func TestAddresses(t *testing.T) {
@@ -175,6 +177,24 @@ func TestDecodeTransfer(t *testing.T) {
 	for _, tt := range tests {
 		got, err := io.ReadAll(decodeTransfer(tt.enc, strings.NewReader(tt.in)))
 		if err != nil || string(got) != tt.want {
+			t.Errorf("%s %q: %q, %v", tt.enc, tt.in, got, err)
+		}
+	}
+}
+
+// A source that fails partway gives an error, whatever the encoding, and
+// not the end of a content cut short.
+func TestDecodingPassesOnAFailure(t *testing.T) {
+	failure := errors.New("connection reset")
+	for _, tt := range []struct{ enc, in string }{
+		{"base64", "aGVs"},
+		{"base64", "aGVsbG8gd2"},
+		{"quoted-printable", "caf=C3=A9"},
+		{"", "as is"},
+	} {
+		src := io.MultiReader(strings.NewReader(tt.in), iotest.ErrReader(failure))
+		got, err := io.ReadAll(decodeTransfer(tt.enc, src))
+		if !errors.Is(err, failure) {
 			t.Errorf("%s %q: %q, %v", tt.enc, tt.in, got, err)
 		}
 	}

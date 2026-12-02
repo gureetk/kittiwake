@@ -543,7 +543,9 @@ func (b *builder) body(w *message.Writer, p *bodyPart) error {
 			return err
 		}
 		_, err = io.Copy(w, r)
-		r.Close()
+		if cerr := r.Close(); err == nil {
+			err = cerr
+		}
 		if err != nil {
 			return err
 		}

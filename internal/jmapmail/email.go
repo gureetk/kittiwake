@@ -359,8 +359,10 @@ func (g *getter) fetch(e store.Email, s imapread.Section, limit int64) ([]byte, 
 	if err != nil {
 		return nil, g.serverError(err)
 	}
-	defer r.Close()
 	data, err := readAllLimited(r, limit)
+	if cerr := r.Close(); err == nil {
+		err = cerr
+	}
 	if err != nil {
 		return nil, g.serverError(err)
 	}

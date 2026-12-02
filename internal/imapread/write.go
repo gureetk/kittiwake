@@ -173,7 +173,7 @@ func (w *Writer) Move(ctx context.Context, from string, validity uint32, uids []
 			if err != nil {
 				return moveError(err)
 			}
-			moved = Moved{UIDValidity: data.UIDValidity, UIDs: pairs(data.SourceUIDs, data.DestUIDs)}
+			moved = Moved{UIDValidity: data.UIDValidity, UIDs: pairs(data.SourceUIDs, data.DestUIDs, len(uids))}
 			return nil
 		}
 		var data *imap.CopyData
@@ -184,7 +184,7 @@ func (w *Writer) Move(ctx context.Context, from string, validity uint32, uids []
 		if err != nil {
 			return moveError(err)
 		}
-		moved = Moved{UIDValidity: data.UIDValidity, UIDs: pairs(data.SourceUIDs, data.DestUIDs)}
+		moved = Moved{UIDValidity: data.UIDValidity, UIDs: pairs(data.SourceUIDs, data.DestUIDs, len(uids))}
 		return c.remove(set)
 	})
 	return moved, err
@@ -200,11 +200,14 @@ func moveError(err error) error {
 	return err
 }
 
-// pairs matches the UIDs a COPYUID response gives, in order.
-func pairs(from, to imap.NumSet) map[uint32]uint32 {
+// pairs matches the UIDs a COPYUID response gives, in order. The response
+// answers for at most asked messages. A server that names more is not
+// believed, and its sets are not written out: a range takes a few bytes to
+// name four thousand million UIDs.
+func pairs(from, to imap.NumSet, asked int) map[uint32]uint32 {
 	src, ok1 := from.(imap.UIDSet)
 	dst, ok2 := to.(imap.UIDSet)
-	if !ok1 || !ok2 {
+	if !ok1 || !ok2 || !within(src, asked) || !within(dst, asked) {
 		return nil
 	}
 	a, aok := src.Nums()
@@ -217,6 +220,16 @@ func pairs(from, to imap.NumSet) map[uint32]uint32 {
 		out[uint32(a[i])] = uint32(b[i])
 	}
 	return out
+}
+
+// within reports whether a set names at most most UIDs. A set with "*"
+// in it may pass, but cannot be written out (Nums refuses it).
+func within(set imap.UIDSet, most int) bool {
+	total := uint64(0)
+	for _, r := range set {
+		total += uint64(r.Stop-r.Start) + 1
+	}
+	return total <= uint64(most)
 }
 
 // remove marks messages \Deleted in the selected folder and expunges them

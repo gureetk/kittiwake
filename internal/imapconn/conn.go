@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"mime"
 	"net"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -175,6 +176,67 @@ func (c *Conn) Closed() bool {
 	}
 }
 
+// Watchdog cuts a connection when time runs out on an exchange, unless it
+// is stopped first.
+//
+// A timer on its own will not do. One that goes off as the exchange ends
+// can no longer be stopped, and has not cut the connection yet either: the
+// connection would look sound, be handed to someone else, and be cut under
+// them a moment later. A Watchdog goes off or is stopped, never both, and
+// Stop says which.
+type Watchdog struct {
+	c *Conn
+
+	mu    sync.Mutex
+	timer *time.Timer
+	until time.Time // when it goes off
+	done  bool      // stopped, or gone off
+	fired bool      // gone off
+}
+
+// Watch starts a watchdog that cuts the connection after d.
+func (c *Conn) Watch(d time.Duration) *Watchdog {
+	w := &Watchdog{c: c, until: time.Now().Add(d)}
+	w.timer = time.AfterFunc(d, w.expire)
+	return w
+}
+
+func (w *Watchdog) expire() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	// The timer may have gone off just before More set it again; then this
+	// is the old alarm, and the new one is still to come.
+	if w.done || time.Now().Before(w.until) {
+		return
+	}
+	w.done, w.fired = true, true
+	w.c.Cut()
+}
+
+// More gives the exchange d from now, as when some of what it moves has
+// gone through. It reports false, and does nothing, once the watchdog has
+// gone off or been stopped.
+func (w *Watchdog) More(d time.Duration) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.done {
+		return false
+	}
+	w.until = time.Now().Add(d)
+	w.timer.Reset(d)
+	return true
+}
+
+// Stop ends the watch, and reports whether the watchdog had gone off and
+// cut the connection. After Stop has reported false it never does.
+func (w *Watchdog) Stop() (fired bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.done = true
+	w.timer.Stop()
+	return w.fired
+}
+
 // Do runs one exchange with the server under the time limit. The client
 // library waits without limit for an answer that never starts, so when time
 // runs out Do closes the connection, which makes the pending call fail.
@@ -191,22 +253,14 @@ func (c *Conn) Do(action string, fn func() error) error {
 // gone through, with how long the rest may take from then on, so that a
 // slow line is not cut off while it is still moving.
 func (c *Conn) DoMoving(action string, fn func(more func(time.Duration)) error) error {
-	var timedOut atomic.Bool
 	limit := c.timeout
-	watchdog := time.AfterFunc(limit, func() {
-		timedOut.Store(true)
-		c.Cut()
-	})
+	w := c.Watch(limit)
 	err := fn(func(d time.Duration) {
-		// A watchdog that has gone off stays gone off: Stop reports false,
-		// and Reset is not reached.
-		if watchdog.Stop() {
+		if w.More(d) {
 			limit = d
-			watchdog.Reset(d)
 		}
 	})
-	watchdog.Stop()
-	if timedOut.Load() {
+	if w.Stop() {
 		return fmt.Errorf("%w within %s while %s", ErrNoAnswer, limit, action)
 	}
 	if err == nil {

@@ -3,6 +3,7 @@ package jmapmail
 import (
 	"bufio"
 	"encoding/base64"
+	"errors"
 	"html"
 	"io"
 	"mime"
@@ -275,11 +276,14 @@ func decodeTransfer(encoding string, r io.Reader) io.Reader {
 // base64Filter passes on only the characters of the base64 alphabet, so
 // that line breaks and stray spaces do not stop the decoder, and stops at
 // the end of the padding, so that whatever follows it does not either.
-// Padding that is missing at the end is supplied.
+// Padding that is missing at the end is supplied. A failure to read is
+// passed on, and is not taken for the end: what was read until then is
+// part of the content only.
 type base64Filter struct {
 	r      *bufio.Reader
 	padded bool
 	done   bool
+	err    error  // the failure that ended reading, other than the end
 	count  int    // characters passed on
 	tail   []byte // padding still to pass on
 }
@@ -290,6 +294,10 @@ func (f *base64Filter) Read(p []byte) (int, error) {
 		c, err := f.r.ReadByte()
 		if err != nil {
 			f.done = true
+			if !errors.Is(err, io.EOF) {
+				f.err = err
+				break
+			}
 			if !f.padded && f.count%4 >= 2 {
 				f.tail = []byte("==")[:4-f.count%4]
 			}
@@ -317,6 +325,9 @@ func (f *base64Filter) Read(p []byte) (int, error) {
 		n++
 	}
 	if n == 0 && f.done {
+		if f.err != nil {
+			return 0, f.err
+		}
 		return 0, io.EOF
 	}
 	return n, nil
