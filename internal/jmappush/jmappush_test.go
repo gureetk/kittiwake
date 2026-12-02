@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -452,6 +453,31 @@ func TestOneMessageAtATime(t *testing.T) {
 	f.quiet(3)
 }
 
+// Verifications go out a few at a time, however many subscriptions are
+// made at once: one to a push server that is slow to answer holds up the
+// others rather than adding to what is under way.
+func TestVerificationsGoOutAFewAtATime(t *testing.T) {
+	f := newFixture(t, options{})
+	release := make(chan struct{})
+	f.endpoint.Reply(func(_ int, w http.ResponseWriter) {
+		<-release
+		w.WriteHeader(http.StatusCreated)
+	})
+	var once sync.Once
+	free := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(free)
+	c := newClient(t)
+	const made = 3 * verifiers
+	for range made / 2 {
+		f.subscribe("phone", c, nil)
+		f.subscribe("tablet", c, nil)
+	}
+	f.waitRequests(verifiers)
+	f.quiet(verifiers)
+	free()
+	f.waitRequests(made)
+}
+
 func TestPlaintext(t *testing.T) {
 	refused := newFixture(t, options{})
 	_, out := refused.call("phone", "PushSubscription/set", map[string]any{"create": map[string]any{
@@ -550,6 +576,9 @@ func TestCreateRefuses(t *testing.T) {
 		{"expired", with("expires", time.Now().Add(-time.Minute).UTC().Format(utcDate)), "expires"},
 		{"not a date", with("expires", "tomorrow"), "expires"},
 		{"types not a list", with("types", "Email"), "types"},
+		{"a long url", with("url", f.endpoint.Address("/up?"+strings.Repeat("x", maxURL))), "url"},
+		{"too many types", with("types", slices.Repeat([]string{"Email"}, maxTypes+1)), "types"},
+		{"a long type", with("types", []string{strings.Repeat("x", maxTypeName+1)}), "types"},
 		{"an id", with("id", "p1"), "id"},
 		{"an unknown property", with("colour", "blue"), "colour"},
 	}
@@ -590,6 +619,9 @@ func TestUpdate(t *testing.T) {
 		if out := update("phone", map[string]any{prop: "x"}); !hasSetError(out, "notUpdated", id, "invalidProperties", prop) {
 			t.Errorf("changing %s: %v", prop, out)
 		}
+	}
+	if out := update("phone", map[string]any{"types": slices.Repeat([]string{"Email"}, maxTypes+1)}); !hasSetError(out, "notUpdated", id, "invalidProperties", "types") {
+		t.Errorf("too many types: %v", out)
 	}
 	if out := update("phone", map[string]any{"types/0": "Email"}); !hasSetError(out, "notUpdated", id, "invalidPatch", "") {
 		t.Errorf("a patch inside a property: %v", out)

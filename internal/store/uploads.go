@@ -13,8 +13,13 @@ import (
 const UploadLife = 24 * time.Hour
 
 // MaxUploads is how many bytes of uploads one account may have kept at a
-// time.
+// time. Each upload counts as uploadCost bytes more than its size.
 const MaxUploads = 256 << 20
+
+// uploadCost is what an upload takes beyond its data: its row, its id and
+// type, and the seal. It is counted so that uploads of nothing cannot pile
+// up without end.
+const uploadCost = 4 << 10
 
 // ErrNoUpload is returned for an upload that is not there, or has expired.
 var ErrNoUpload = errors.New("no such upload")
@@ -40,10 +45,10 @@ func (a *Account) AddUpload(ctx context.Context, typ string, data []byte) (strin
 			return err
 		}
 		var total int64
-		if err := tx.QueryRowContext(ctx, "SELECT coalesce(sum(size), 0) FROM uploads WHERE account = ?", a.key).Scan(&total); err != nil {
+		if err := tx.QueryRowContext(ctx, "SELECT coalesce(sum(size), 0) + count(*) * ? FROM uploads WHERE account = ?", uploadCost, a.key).Scan(&total); err != nil {
 			return err
 		}
-		if total+int64(len(data)) > a.st.uploadLimit {
+		if total+int64(len(data))+uploadCost > a.st.uploadLimit {
 			return ErrUploadsFull
 		}
 		_, err := tx.ExecContext(ctx, "INSERT INTO uploads (account, id, type, size, data, created) VALUES (?, ?, ?, ?, ?, ?)",

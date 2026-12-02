@@ -122,6 +122,10 @@ type Server struct {
 	// stall is how long a request may go without a byte of it arriving,
 	// or an answer without a byte of it being taken. Tests lower it.
 	stall time.Duration
+
+	// answers is how many bytes of responses one request may hold before
+	// its later calls are refused. Tests lower it.
+	answers int64
 }
 
 // method is a registered method.
@@ -172,6 +176,7 @@ func New(opts Options) (*Server, error) {
 		requests: make(chan struct{}, limits.MaxConcurrentRequests),
 		failures: newLimiter(failureBurst, failureEvery),
 		stall:    stallLimit,
+		answers:  maxAnswers,
 	}
 	s.capabilities = map[string]any{
 		CapCore: map[string]any{

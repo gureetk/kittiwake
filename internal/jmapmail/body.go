@@ -2,6 +2,7 @@ package jmapmail
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/base64"
 	"errors"
 	"html"
@@ -336,13 +337,25 @@ func (f *base64Filter) Read(p []byte) (int, error) {
 // textValue decodes a text part's content into UTF-8: transfer encoding,
 // then character set, cut to at most max bytes if max is above zero, on a
 // character boundary. problem reports content that is not what its header
-// says it is.
+// says it is. cut says that content is only the start of the part, and may
+// end within an escape or a character, which is no fault of the part.
 func textValue(p *part, content []byte, max int, cut bool) (value string, problem, truncated bool) {
+	if cut {
+		content = wholeEscapes(p.Encoding, content)
+	}
 	decoded, err := io.ReadAll(decodeTransfer(p.Encoding, strings.NewReader(string(content))))
 	if err != nil {
 		problem = true // keep what was decoded before the damage
 	}
 	value, bad := charset.Decode(p.charset(), decoded)
+	// A character takes at most four bytes in any character set read
+	// here, so if only the cut is in the way, the text reads cleanly
+	// without at most its last three bytes.
+	for i := 1; cut && bad && i <= 3 && i <= len(decoded); i++ {
+		if v, b := charset.Decode(p.charset(), decoded[:len(decoded)-i]); !b {
+			value, bad = v, false
+		}
+	}
 	problem = problem || bad
 	truncated = cut
 	if max > 0 && len(value) > max {
@@ -353,6 +366,32 @@ func textValue(p *part, content []byte, max int, cut bool) (value string, proble
 		truncated = true
 	}
 	return value, problem, truncated
+}
+
+// wholeEscapes takes off the end of content that has been cut short what
+// is left of an escape the cut went through: a quoted-printable "=" without
+// both its digits, or a lone base64 character, which makes no byte.
+func wholeEscapes(encoding string, content []byte) []byte {
+	switch encoding {
+	case "quoted-printable":
+		if i := bytes.LastIndexByte(content, '='); i >= 0 && i >= len(content)-2 {
+			return content[:i]
+		}
+	case "base64":
+		// Whatever follows padding is not read, so it does no harm to
+		// count it as well.
+		n, last := 0, -1
+		for i, c := range content {
+			switch {
+			case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '+', c == '/':
+				n, last = n+1, i
+			}
+		}
+		if n%4 == 1 {
+			return content[:last]
+		}
+	}
+	return content
 }
 
 // previewLength is how much text a preview holds (RFC 8621: up to 256

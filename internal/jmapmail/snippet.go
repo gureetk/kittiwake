@@ -264,13 +264,15 @@ func excerpt(text string, terms []string) (string, bool) {
 		return "", false
 	}
 	first := found[0]
-	if len(escapeHTML(string(runes[first.start:first.end])))+len("<mark></mark>") > maxSnippet {
+	marked := len(escapeHTML(string(runes[first.start:first.end]))) + len("<mark></mark>")
+	if marked > maxSnippet {
 		return "", false
 	}
+	// The text before the match takes no room the match needs.
 	start, lead := first.start, 0
 	for start > 0 {
 		n := len(escapeHTML(string(runes[start-1])))
-		if lead+n > snippetLead {
+		if lead+n > min(snippetLead, maxSnippet-marked) {
 			break
 		}
 		lead += n

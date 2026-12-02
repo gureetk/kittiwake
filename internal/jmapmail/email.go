@@ -49,6 +49,17 @@ const (
 // client that wants the rest asks again for fewer messages. Tests lower it.
 var maxValuesPerGet int64 = 32 << 20
 
+// maxHeadersPerGet is how much header text one Email/get holds, over all
+// its messages and parts: the header blocks it fetches from the server, and
+// the fields it returns under "headers" and "header:" properties, with the
+// names of the latter. A client
+// may ask for the same fields under many such properties, a name's case
+// differing in each, and each holds a copy of them. Past the limit the call
+// fails, since a header cut short could be taken for the whole of it; a
+// client that wants that much asks for fewer messages at a time. Tests
+// lower it.
+var maxHeadersPerGet int64 = 32 << 20
+
 type emailGetArgs struct {
 	getArgs
 	BodyProperties      *[]string `json:"bodyProperties"`
@@ -105,7 +116,8 @@ func emailGet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (any, error
 	if err != nil {
 		return nil, err
 	}
-	g := &getter{ctx: ctx, src: src, args: &args, props: props, partProps: partProps, boxes: make(map[string]store.Mailbox), values: maxValuesPerGet}
+	g := &getter{ctx: ctx, src: src, args: &args, props: props, partProps: partProps, boxes: make(map[string]store.Mailbox),
+		values: maxValuesPerGet, headers: maxHeadersPerGet}
 	for _, b := range boxes {
 		g.boxes[b.ID] = b
 	}
@@ -157,6 +169,27 @@ type getter struct {
 	stale     bool  // the server and the index disagree somewhere
 	root      *part // the structure of the message being built
 	values    int64 // bytes of body values the call may still return
+	headers   int64 // bytes of header text the call may still hold
+}
+
+// spend takes n bytes of header text from what the call may hold, and
+// fails the call once it has taken more.
+func (g *getter) spend(n int) error {
+	g.headers -= int64(n)
+	if g.headers < 0 {
+		return &jmap.MethodError{Type: "requestTooLarge",
+			Description: fmt.Sprintf("the header fields asked for come to more than %d bytes; ask for fewer messages at a time", maxHeadersPerGet)}
+	}
+	return nil
+}
+
+// headerText is how much text a list of header fields holds.
+func headerText(fields []field) int {
+	n := 0
+	for _, f := range fields {
+		n += len(f.name) + len(f.value)
+	}
+	return n
 }
 
 // indexed reports whether a header field is one the index keeps.
@@ -201,6 +234,9 @@ func (g *getter) email(e store.Email) (map[string]any, error) {
 		if err != nil {
 			return nil, err
 		}
+		if err := g.spend(len(raw)); err != nil {
+			return nil, err
+		}
 		fields = parseHeader(raw)
 	}
 	headerValue := func(name, form string) any {
@@ -209,6 +245,9 @@ func (g *getter) email(e store.Email) (map[string]any, error) {
 	for _, p := range g.props {
 		switch p {
 		case "headers":
+			if err := g.spend(headerText(fields)); err != nil {
+				return nil, err
+			}
 			list := make([]map[string]string, len(fields))
 			for i, f := range fields {
 				list[i] = map[string]string{"name": f.name, "value": asRaw(f.value)}
@@ -230,6 +269,12 @@ func (g *getter) email(e store.Email) (map[string]any, error) {
 			obj[p] = headerValue("Date", "Date")
 		default:
 			if h, ok := parseHeaderProperty(p); ok {
+				// Its name is counted too, as each object holds it: a
+				// client may ask for any number of fields that are not
+				// there.
+				if err := g.spend(len(p) + h.text(fields)); err != nil {
+					return nil, err
+				}
 				obj[p] = h.value(fields)
 			}
 		}
@@ -400,6 +445,9 @@ func (g *getter) partObject(e store.Email, p *part, withSub bool) (map[string]an
 		if err != nil {
 			return nil, err
 		}
+		if err := g.spend(len(raw)); err != nil {
+			return nil, err
+		}
 		fields = parseHeader(raw)
 	}
 	null := func(s string) any {
@@ -423,6 +471,9 @@ func (g *getter) partObject(e store.Email, p *part, withSub bool) (map[string]an
 		case "size":
 			obj[prop] = p.decodedSize()
 		case "headers":
+			if err := g.spend(headerText(fields)); err != nil {
+				return nil, err
+			}
 			list := []map[string]string{}
 			for _, f := range fields {
 				list = append(list, map[string]string{"name": f.name, "value": asRaw(f.value)})
@@ -450,6 +501,9 @@ func (g *getter) partObject(e store.Email, p *part, withSub bool) (map[string]an
 			// Handled below, for every multipart in a structure.
 		default:
 			if h, ok := parseHeaderProperty(prop); ok {
+				if err := g.spend(len(prop) + h.text(fields)); err != nil {
+					return nil, err
+				}
 				obj[prop] = h.value(fields)
 			}
 		}
@@ -530,7 +584,7 @@ func (g *getter) bodyValues(e store.Email, root *part, text, htmlBody []*part) (
 		// Enough of the stored text for the decoded value to fill the
 		// limit: base64 and quoted-printable take more room than what they
 		// encode.
-		limit = min(limit, int64(g.args.MaxBodyValueBytes)*4+1024)
+		limit = min(limit, int64(min(g.args.MaxBodyValueBytes, maxValueFetch))*4+1024)
 	}
 	out := map[string]any{}
 	for _, p := range parts {

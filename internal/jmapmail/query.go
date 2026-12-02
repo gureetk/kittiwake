@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"reflect"
 	"slices"
 	"time"
 
@@ -59,6 +61,16 @@ type condition struct {
 	Body                    *string    `json:"body"`
 	Header                  []string   `json:"header"`
 }
+
+// conditionFields are the names a condition may have, those of condition.
+var conditionFields = func() map[string]bool {
+	out := map[string]bool{}
+	t := reflect.TypeFor[condition]()
+	for i := range t.NumField() {
+		out[t.Field(i).Tag.Get("json")] = true
+	}
+	return out
+}()
 
 func unsupportedFilter(what string) error {
 	return &jmap.MethodError{Type: "unsupportedFilter", Description: what}
@@ -189,22 +201,52 @@ func buildQuery(ctx context.Context, src *Source, filter json.RawMessage, sorts 
 		if q.Filter, err = f.filter(filter, 0); err != nil {
 			return q, err
 		}
+		if err := f.search(); err != nil {
+			return q, err
+		}
 	}
 	return q, nil
 }
 
 // filterer turns a JMAP filter into one for the index, asking the mail
-// server about the conditions the index cannot check.
+// server about the conditions the index cannot check. The whole filter is
+// read before the server is asked anything, so that one past the limits
+// below costs the server nothing.
 type filterer struct {
-	ctx context.Context
-	src *Source
+	ctx     context.Context
+	src     *Source
+	nodes   int       // operators and conditions read
+	pending []pending // what the server is to be asked, in order
+}
+
+// pending is a condition the server is to be asked about, and where in
+// the filter its answer goes.
+type pending struct {
+	criteria *imap.SearchCriteria
+	onlyIn   string
+	found    *store.Filter
 }
 
 // maxFilterDepth bounds how deeply operators may nest.
 const maxFilterDepth = 16
 
+// maxFilterSearches bounds how many conditions of one filter the mail
+// server is asked about. Each is a search of every folder, one after the
+// other, and a filter may otherwise hold as many as a request has room for.
+// A search box that looks for each of a few words in a few places needs a
+// dozen or two.
+const maxFilterSearches = 32
+
+// maxFilterNodes bounds how many operators and conditions one filter may
+// hold. The index turns a filter into one SQL expression, and SQLite
+// refuses one nested more than 1000 deep, which a long run of ORs is.
+const maxFilterNodes = 256
+
 func (f *filterer) filter(raw json.RawMessage, depth int) (store.Filter, error) {
-	op, _, err := filterNode(raw, depth)
+	if f.nodes++; f.nodes > maxFilterNodes {
+		return nil, unsupportedFilter(fmt.Sprintf("a filter may hold at most %d operators and conditions", maxFilterNodes))
+	}
+	op, fields, err := filterNode(raw, depth)
 	if err != nil {
 		return nil, err
 	}
@@ -220,6 +262,13 @@ func (f *filterer) filter(raw json.RawMessage, depth int) (store.Filter, error) 
 		return out, nil
 	}
 
+	// A condition this server does not know would otherwise be left out,
+	// and the filter match more than the client meant.
+	for _, name := range slices.Sorted(maps.Keys(fields)) {
+		if !conditionFields[name] {
+			return nil, unsupportedFilter("no condition " + name)
+		}
+	}
 	var c condition
 	if err := json.Unmarshal(raw, &c); err != nil {
 		return nil, &jmap.MethodError{Type: "invalidArguments", Description: "the filter cannot be read"}
@@ -279,16 +328,30 @@ func (f *filterer) filter(raw json.RawMessage, depth int) (store.Filter, error) 
 	if len(criteria.Text)+len(criteria.Body)+len(criteria.Header) == 0 {
 		return cond, nil
 	}
-	found, err := f.search(&criteria, cond.InMailbox)
-	if err != nil {
-		return nil, err
+	if len(f.pending) >= maxFilterSearches {
+		return nil, unsupportedFilter(fmt.Sprintf("a filter may search the text of messages in at most %d conditions", maxFilterSearches))
 	}
-	return store.Operator{Op: "AND", Conditions: []store.Filter{cond, found}}, nil
+	both := []store.Filter{cond, nil} // the second is filled in by search
+	f.pending = append(f.pending, pending{criteria: &criteria, onlyIn: cond.InMailbox, found: &both[1]})
+	return store.Operator{Op: "AND", Conditions: both}, nil
 }
 
-// search asks the server which messages match, in one folder or in all,
-// and returns their ids.
-func (f *filterer) search(criteria *imap.SearchCriteria, onlyIn string) (store.IDSet, error) {
+// search asks the server about the conditions the filter holds that the
+// index cannot check, and puts the answers in their places.
+func (f *filterer) search() error {
+	for _, p := range f.pending {
+		found, err := f.searchFolders(p.criteria, p.onlyIn)
+		if err != nil {
+			return err
+		}
+		*p.found = found
+	}
+	return nil
+}
+
+// searchFolders asks the server which messages match, in one folder or in
+// all, and returns their ids.
+func (f *filterer) searchFolders(criteria *imap.SearchCriteria, onlyIn string) (store.IDSet, error) {
 	boxes, err := f.src.Index.Mailboxes(f.ctx)
 	if err != nil {
 		return nil, err

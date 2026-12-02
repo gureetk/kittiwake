@@ -361,6 +361,17 @@ func (h headerProperty) value(fields []field) any {
 	return convert(vals[len(vals)-1])
 }
 
+// text is how much header text the property's value is made from, at
+// most: every instance of the field, though without :all only the last is
+// used.
+func (h headerProperty) text(fields []field) int {
+	n := 0
+	for _, v := range values(fields, h.name) {
+		n += len(v)
+	}
+	return n
+}
+
 // readAllLimited reads at most n bytes.
 func readAllLimited(r io.Reader, n int64) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(r, n))

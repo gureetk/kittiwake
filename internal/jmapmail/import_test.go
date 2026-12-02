@@ -2,6 +2,7 @@ package jmapmail
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -63,6 +64,23 @@ func TestUpload(t *testing.T) {
 	if status != http.StatusCreated || out["accountId"] != f.acct || out["size"] != float64(5) ||
 		out["type"] != "text/plain; charset=UTF-8" || !strings.HasPrefix(out["blobId"].(string), "u") {
 		t.Errorf("upload: %d %v", status, out)
+	}
+	// Only the type, subtype and charset of the type given are kept.
+	for given, kept := range map[string]string{
+		`text/plain; name="holiday plans.txt"; charset=us-ascii; format=flowed`: "text/plain; charset=us-ascii",
+		`application/pdf; name="report.pdf"`:                                    "application/pdf",
+		"text/plain; charset=" + strings.Repeat("x", 41):                        "text/plain",
+		"application/" + strings.Repeat("x", 128):                               "application/octet-stream",
+		"not a type": "application/octet-stream",
+	} {
+		status, out := f.upload(given, []byte("hello"))
+		if status != http.StatusCreated || out["type"] != kept {
+			t.Errorf("%q: %d %v, want %q", given, status, out["type"], kept)
+			continue
+		}
+		if u, err := f.idx.Upload(context.Background(), out["blobId"].(string)); err != nil || u.Type != kept {
+			t.Errorf("%q kept as %+v, %v", given, u, err)
+		}
 	}
 	if status, _ := f.upload("", make([]byte, 1001)); status != http.StatusRequestEntityTooLarge {
 		t.Errorf("past the limit: %d", status)

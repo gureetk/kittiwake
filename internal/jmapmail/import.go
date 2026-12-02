@@ -53,12 +53,7 @@ func upload(limits jmap.Limits) jmap.Handler {
 		case err != nil:
 			return // the client went away
 		}
-		typ := r.Header.Get("Content-Type")
-		if mt, params, err := mime.ParseMediaType(typ); err == nil {
-			typ = mime.FormatMediaType(mt, params)
-		} else {
-			typ = "application/octet-stream"
-		}
+		typ := uploadType(r.Header.Get("Content-Type"))
 		id, err := src.Index.AddUpload(r.Context(), typ, data)
 		if errors.Is(err, store.ErrUploadsFull) {
 			limitProblem(w, "maxSizeUpload", err.Error())
@@ -72,6 +67,29 @@ func upload(limits jmap.Limits) jmap.Handler {
 		w.WriteHeader(http.StatusCreated)
 		json.NewEncoder(w).Encode(map[string]any{"accountId": a.ID(), "blobId": id, "type": typ, "size": len(data)})
 	}
+}
+
+// uploadType is the type an upload is kept with: the type and subtype of
+// contentType, and its charset if it gives one, which is all a blob's type
+// is used for. The rest, a file name for one, is not kept, since the type
+// is not sealed as the data is. A type that cannot be read, or is longer
+// than RFC 6838 and the charset registry allow, is
+// application/octet-stream.
+func uploadType(contentType string) string {
+	const fallback = "application/octet-stream"
+	mt, params, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return fallback
+	}
+	main, sub, _ := strings.Cut(mt, "/")
+	if len(main) > 127 || len(sub) > 127 {
+		return fallback
+	}
+	kept := map[string]string{}
+	if cs, ok := params["charset"]; ok && len(cs) <= 40 {
+		kept["charset"] = cs
+	}
+	return mime.FormatMediaType(mt, kept)
 }
 
 // limitProblem answers with a request-level limit error (RFC 8620, 3.6.1).

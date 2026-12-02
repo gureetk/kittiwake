@@ -210,3 +210,46 @@ func TestPreview(t *testing.T) {
 		t.Errorf("preview of %d characters", len([]rune(got)))
 	}
 }
+
+// Text fetched only in part may end within a character or an escape. That
+// is the cut's doing, not the message's, and is not reported as a problem;
+// what is left of the character is left out.
+func TestACutIsNotAnEncodingProblem(t *testing.T) {
+	cafe := "café, then more"
+	upTo := func(s, end string) string { return s[:strings.Index(s, end)+len(end)] }
+	tests := []struct {
+		name, encoding, charset, content, want string
+	}{
+		{"within a character", "8bit", "utf-8", cafe[:4], "caf"},
+		{"within a character, said to be ASCII", "8bit", "", cafe[:4], "caf"},
+		{"within the first character", "8bit", "utf-8", "é"[:1], ""},
+		{"within a character of four bytes", "8bit", "utf-8", ("caf" + string(rune(0x1F600)))[:6], "caf"},
+		{"within an escape", "quoted-printable", "utf-8", upTo("caf=C3=A9, then", "=A"), "caf"},
+		{"after the = of an escape", "quoted-printable", "utf-8", upTo("caf=C3=A9, then", "=C3="), "caf"},
+		{"within a soft line break", "quoted-printable", "utf-8", "caf=C3=A9 and=\r", "café and"},
+		{"after a lone base64 character", "base64", "utf-8", "Y2Fmw6ksIHRoZW4gbW9yZQ"[:5], "caf"},
+		{"within a character from base64", "base64", "utf-8", "Y2Fmw6ksIHRoZW4gbW9yZQ"[:6], "caf"},
+		{"within a character of UTF-16", "binary", "utf-16be", string([]byte{0, 'c', 0, 'a', 0, 'f', 0}), "caf"},
+	}
+	for _, tt := range tests {
+		p := &part{Type: "text/plain", Encoding: tt.encoding, Params: map[string]string{}}
+		if tt.charset != "" {
+			p.Params["charset"] = tt.charset
+		}
+		value, problem, truncated := textValue(p, []byte(tt.content), 0, true)
+		if value != tt.want || problem || !truncated {
+			t.Errorf("%s: %q, problem %v, truncated %v; want %q", tt.name, value, problem, truncated, tt.want)
+		}
+		// The same content, whole, is damaged.
+		if tt.name != "within a soft line break" {
+			if _, problem, _ := textValue(p, []byte(tt.content), 0, false); !problem {
+				t.Errorf("%s: not cut, it is no problem", tt.name)
+			}
+		}
+	}
+	// Damage before the cut is still damage.
+	p := &part{Type: "text/plain", Encoding: "8bit", Params: map[string]string{"charset": "utf-8"}}
+	if _, problem, _ := textValue(p, []byte(cafe[:4]+cafe[5:]+cafe[:4]), 0, true); !problem {
+		t.Error("a broken character before the cut is no problem")
+	}
+}
