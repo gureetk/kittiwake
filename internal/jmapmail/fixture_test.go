@@ -136,16 +136,15 @@ type fixture struct {
 
 // fixtureOptions changes what newFixture makes.
 type fixtureOptions struct {
-	writable bool        // give the account a writer
-	sending  bool        // and a sender, to an SMTP test server
-	caps     []imap.Cap  // more server capabilities
-	limits   jmap.Limits // the server's, if not the default
+	sending bool        // give the account a sender, to an SMTP test server
+	caps    []imap.Cap  // more server capabilities
+	limits  jmap.Limits // the server's, if not the default
 }
 
-// newWritableFixture is newFixture with a writer, on a server with caps
-// beyond those newFixture gives.
+// newWritableFixture is newFixture on a server with caps beyond those
+// newFixture gives.
 func newWritableFixture(t *testing.T, caps ...imap.Cap) *fixture {
-	return newFixtureWith(t, fixtureOptions{writable: true, caps: caps})
+	return newFixtureWith(t, fixtureOptions{caps: caps})
 }
 
 // changedFolders returns the folders Email/set asked to have synced.
@@ -223,8 +222,13 @@ func newFixtureWith(t *testing.T, opts fixtureOptions) *fixture {
 	if err := f.idx.SyncIdentities(context.Background(), addresses, "User"); err != nil {
 		t.Fatal(err)
 	}
-	src := &Source{Index: f.idx, Reader: reader, Addresses: addresses,
-		Stale: func() { f.stale.Add(1) }}
+	src := &Source{Index: f.idx, Reader: reader, Writer: imapread.NewWriter(reader), Addresses: addresses,
+		Stale: func() { f.stale.Add(1) }, SyncFolders: f.sync.SyncFolders, ChangeFolders: f.sync.ChangeFolders,
+		Changed: func(folder string) {
+			f.changedMu.Lock()
+			f.changed = append(f.changed, folder)
+			f.changedMu.Unlock()
+		}}
 	if opts.sending {
 		f.smtp = smtptest.New(t, smtptest.Options{Username: imaptest.Username, Password: imaptest.Password})
 		sender, err := smtpsend.New(smtpsend.Options{
@@ -236,16 +240,6 @@ func newFixtureWith(t *testing.T, opts fixtureOptions) *fixture {
 		}
 		src.Sender, src.Logger = sender, logger
 	}
-	if opts.writable {
-		src.Writer = imapread.NewWriter(reader)
-		src.SyncFolders = f.sync.SyncFolders
-		src.ChangeFolders = f.sync.ChangeFolders
-		src.Changed = func(folder string) {
-			f.changedMu.Lock()
-			f.changed = append(f.changed, folder)
-			f.changedMu.Unlock()
-		}
-	}
 	f.src = src
 	limits := opts.limits
 	if limits == (jmap.Limits{}) {
@@ -254,7 +248,7 @@ func newFixtureWith(t *testing.T, opts fixtureOptions) *fixture {
 	acct := &jmap.Account{
 		Name: "personal", Username: imaptest.Username, Index: f.idx,
 		Capabilities: AccountCapabilities(limits),
-		Data:         src, ReadOnly: !opts.writable,
+		Data:         src,
 	}
 	if f.srv, err = jmap.New(jmap.Options{PublicURL: "https://mail.example.org", Accounts: []*jmap.Account{acct}, Logger: logger, Limits: limits}); err != nil {
 		t.Fatal(err)

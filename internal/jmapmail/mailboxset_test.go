@@ -253,10 +253,6 @@ func TestMailboxSetRefuses(t *testing.T) {
 	if name, out := f.call("Mailbox/set", map[string]any{"ifInState": "nonsense"}); errorType(name, out) != "stateMismatch" {
 		t.Errorf("a wrong ifInState: %s %v", name, out)
 	}
-	ro := newFixture(t)
-	if name, out := ro.call("Mailbox/set", map[string]any{}); errorType(name, out) != "accountReadOnly" {
-		t.Errorf("a read-only account: %s %v", name, out)
-	}
 }
 
 // Every change Mailbox/set makes, on the server and in the index, falls in

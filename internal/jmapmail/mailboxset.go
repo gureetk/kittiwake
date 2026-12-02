@@ -29,9 +29,6 @@ func mailboxSet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (any, err
 	if err != nil {
 		return nil, err
 	}
-	if src.Writer == nil {
-		return nil, readOnly
-	}
 	if len(args.Create)+len(args.Update)+len(args.Destroy) > limits.MaxObjectsInSet {
 		return nil, &jmap.MethodError{Type: "requestTooLarge"}
 	}
@@ -79,7 +76,7 @@ func setMailboxes(ctx context.Context, c *jmap.Call, src *Source, sync func(cont
 	// Creations may name a parent created in the same call, so they go in
 	// rounds until no more can be made.
 	created := map[string]any{}
-	notCreated := map[string]*setError{}
+	notCreated := map[string]*jmap.SetError{}
 	waiting := slices.Sorted(maps.Keys(args.Create))
 	for len(waiting) > 0 {
 		var later []string
@@ -101,7 +98,7 @@ func setMailboxes(ctx context.Context, c *jmap.Call, src *Source, sync func(cont
 		}
 		if len(later) == len(waiting) {
 			for _, cid := range later {
-				notCreated[cid] = invalidProperty("parentId", "there is no mailbox with that parentId")
+				notCreated[cid] = jmap.InvalidProperty("parentId", "there is no mailbox with that parentId")
 			}
 			break
 		}
@@ -109,7 +106,7 @@ func setMailboxes(ctx context.Context, c *jmap.Call, src *Source, sync func(cont
 	}
 
 	updated := map[string]any{}
-	notUpdated := map[string]*setError{}
+	notUpdated := map[string]*jmap.SetError{}
 	for _, id := range slices.Sorted(maps.Keys(args.Update)) {
 		serr, err := m.update(c, id, args.Update[id])
 		if err != nil {
@@ -123,7 +120,7 @@ func setMailboxes(ctx context.Context, c *jmap.Call, src *Source, sync func(cont
 	}
 
 	destroyed := []string{}
-	notDestroyed := map[string]*setError{}
+	notDestroyed := map[string]*jmap.SetError{}
 	// Deepest first, so that a folder and the folders in it can go
 	// together.
 	doomed := slices.Clone(args.Destroy)
@@ -154,17 +151,17 @@ func setMailboxes(ctx context.Context, c *jmap.Call, src *Source, sync func(cont
 		"accountId":    args.AccountID,
 		"oldState":     oldState,
 		"newState":     newState,
-		"created":      nullIfEmpty(created),
-		"updated":      nullIfEmpty(updated),
-		"destroyed":    nullIfEmptyList(destroyed),
-		"notCreated":   nullIfEmpty(notCreated),
-		"notUpdated":   nullIfEmpty(notUpdated),
-		"notDestroyed": nullIfEmpty(notDestroyed),
+		"created":      jmap.NullIfEmpty(created),
+		"updated":      jmap.NullIfEmpty(updated),
+		"destroyed":    jmap.NullIfEmptyList(destroyed),
+		"notCreated":   jmap.NullIfEmpty(notCreated),
+		"notUpdated":   jmap.NullIfEmpty(notUpdated),
+		"notDestroyed": jmap.NullIfEmpty(notDestroyed),
 	}, nil
 }
 
 // errParentLater marks a creation whose parent is made later in the call.
-var errParentLater = &setError{Type: "parentLater"}
+var errParentLater = &jmap.SetError{Type: "parentLater"}
 
 // mailboxes is the folders as one Mailbox/set sees them, kept up to date
 // as it changes them.
@@ -238,13 +235,13 @@ func (m *mailboxes) validName(name string) bool {
 
 // parentName resolves a parentId to the folder name under which a child
 // goes: "" for the top level.
-func (m *mailboxes) parentName(c *jmap.Call, raw json.RawMessage) (string, *setError) {
-	if raw == nil || isNull(raw) {
+func (m *mailboxes) parentName(c *jmap.Call, raw json.RawMessage) (string, *jmap.SetError) {
+	if raw == nil || jmap.IsNull(raw) {
 		return "", nil
 	}
 	var id string
 	if err := json.Unmarshal(raw, &id); err != nil {
-		return "", invalidProperty("parentId", "parentId must be an id or null")
+		return "", jmap.InvalidProperty("parentId", "parentId must be an id or null")
 	}
 	resolved, ok := c.ResolveID(id)
 	if !ok {
@@ -252,7 +249,7 @@ func (m *mailboxes) parentName(c *jmap.Call, raw json.RawMessage) (string, *setE
 	}
 	p, ok := m.byID(resolved)
 	if !ok {
-		return "", invalidProperty("parentId", "there is no mailbox %q", id)
+		return "", jmap.InvalidProperty("parentId", "there is no mailbox %q", id)
 	}
 	return p.Name, nil
 }
@@ -264,36 +261,36 @@ func (m *mailboxes) fullName(parent, name string) string {
 	return parent + m.delim + name
 }
 
-func (m *mailboxes) create(c *jmap.Call, raw json.RawMessage) (map[string]any, *setError, error) {
+func (m *mailboxes) create(c *jmap.Call, raw json.RawMessage) (map[string]any, *jmap.SetError, error) {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
-		return nil, &setError{Type: "invalidProperties", Description: "a Mailbox is an object"}, nil
+		return nil, &jmap.SetError{Type: "invalidProperties", Description: "a Mailbox is an object"}, nil
 	}
 	for name := range fields {
 		if !slices.Contains(mailboxProps, name) {
-			return nil, invalidProperty(name, "%s is set by the server", name), nil
+			return nil, jmap.InvalidProperty(name, "%s is set by the server", name), nil
 		}
 	}
-	if role, ok := fields["role"]; ok && !isNull(role) {
-		return nil, invalidProperty("role", "a role cannot be given to a folder here"), nil
+	if role, ok := fields["role"]; ok && !jmap.IsNull(role) {
+		return nil, jmap.InvalidProperty("role", "a role cannot be given to a folder here"), nil
 	}
 	var name string
 	if err := json.Unmarshal(fields["name"], &name); err != nil || !m.validName(name) {
-		return nil, invalidProperty("name", "a mailbox needs a name without %q, leading or trailing space, or control characters", m.delim), nil
+		return nil, jmap.InvalidProperty("name", "a mailbox needs a name without %q, leading or trailing space, or control characters", m.delim), nil
 	}
 	parent, serr := m.parentName(c, fields["parentId"])
 	if serr != nil {
 		return nil, serr, nil
 	}
 	subscribe := false
-	if raw, ok := fields["isSubscribed"]; ok && !isNull(raw) {
+	if raw, ok := fields["isSubscribed"]; ok && !jmap.IsNull(raw) {
 		if err := json.Unmarshal(raw, &subscribe); err != nil {
-			return nil, invalidProperty("isSubscribed", "isSubscribed must be true or false"), nil
+			return nil, jmap.InvalidProperty("isSubscribed", "isSubscribed must be true or false"), nil
 		}
 	}
 	full := m.fullName(parent, name)
 	if _, exists := m.byName(full); exists || strings.EqualFold(full, "INBOX") {
-		return nil, invalidProperty("name", "there is a mailbox with that name there already"), nil
+		return nil, jmap.InvalidProperty("name", "there is a mailbox with that name there already"), nil
 	}
 
 	if err := m.src.Writer.CreateFolder(m.ctx, full); err != nil {
@@ -329,7 +326,7 @@ func (m *mailboxes) create(c *jmap.Call, raw json.RawMessage) (map[string]any, *
 			return nil, nil, err
 		}
 	}
-	obj := mailboxObjects([]store.Mailbox{box}, nil, true, m.src.Sender != nil)[box.ID]
+	obj := mailboxObjects([]store.Mailbox{box}, nil, m.src.Sender != nil)[box.ID]
 	out := map[string]any{"id": box.ID}
 	for _, k := range []string{"role", "sortOrder", "totalEmails", "unreadEmails", "totalThreads", "unreadThreads", "myRights"} {
 		out[k] = obj[k]
@@ -338,7 +335,7 @@ func (m *mailboxes) create(c *jmap.Call, raw json.RawMessage) (map[string]any, *
 	return out, nil, nil
 }
 
-func (m *mailboxes) update(c *jmap.Call, id string, patch map[string]json.RawMessage) (*setError, error) {
+func (m *mailboxes) update(c *jmap.Call, id string, patch map[string]json.RawMessage) (*jmap.SetError, error) {
 	resolved, ok := c.ResolveID(id)
 	if !ok {
 		return errNotFound, nil
@@ -349,7 +346,7 @@ func (m *mailboxes) update(c *jmap.Call, id string, patch map[string]json.RawMes
 	}
 	for name := range patch {
 		if !slices.Contains(mailboxProps, name) {
-			return invalidProperty(name, "%s is set by the server", name), nil
+			return jmap.InvalidProperty(name, "%s is set by the server", name), nil
 		}
 	}
 	if raw, ok := patch["role"]; ok {
@@ -359,13 +356,13 @@ func (m *mailboxes) update(c *jmap.Call, id string, patch map[string]json.RawMes
 		}
 		var got any
 		if err := json.Unmarshal(raw, &got); err != nil || got != want {
-			return invalidProperty("role", "a folder's role cannot be changed here"), nil
+			return jmap.InvalidProperty("role", "a folder's role cannot be changed here"), nil
 		}
 	}
 
 	// Where the folder is to be: its name and parent as they are, unless
 	// the patch changes them.
-	obj := mailboxObjects(m.list, nil, true, m.src.Sender != nil)[box.ID]
+	obj := mailboxObjects(m.list, nil, m.src.Sender != nil)[box.ID]
 	name := obj["name"].(string)
 	parent := ""
 	if p, ok := obj["parentId"].(string); ok {
@@ -374,29 +371,29 @@ func (m *mailboxes) update(c *jmap.Call, id string, patch map[string]json.RawMes
 	}
 	if raw, ok := patch["name"]; ok {
 		if err := json.Unmarshal(raw, &name); err != nil || !m.validName(name) {
-			return invalidProperty("name", "a mailbox needs a name without %q, leading or trailing space, or control characters", m.delim), nil
+			return jmap.InvalidProperty("name", "a mailbox needs a name without %q, leading or trailing space, or control characters", m.delim), nil
 		}
 	}
 	if raw, ok := patch["parentId"]; ok {
 		p, serr := m.parentName(c, raw)
 		if serr == errParentLater {
-			serr = invalidProperty("parentId", "there is no mailbox with that parentId")
+			serr = jmap.InvalidProperty("parentId", "there is no mailbox with that parentId")
 		}
 		if serr != nil {
 			return serr, nil
 		}
 		if p == box.Name || strings.HasPrefix(p, box.Name+m.delim) {
-			return invalidProperty("parentId", "a mailbox cannot go inside itself"), nil
+			return jmap.InvalidProperty("parentId", "a mailbox cannot go inside itself"), nil
 		}
 		parent = p
 	}
 	full := m.fullName(parent, name)
 	if full != box.Name {
 		if box.Role == "inbox" {
-			return &setError{Type: "forbidden", Description: "the inbox cannot be renamed or moved"}, nil
+			return &jmap.SetError{Type: "forbidden", Description: "the inbox cannot be renamed or moved"}, nil
 		}
 		if _, exists := m.byName(full); exists || strings.EqualFold(full, "INBOX") {
-			return invalidProperty("name", "there is a mailbox with that name there already"), nil
+			return jmap.InvalidProperty("name", "there is a mailbox with that name there already"), nil
 		}
 		err := m.src.Writer.RenameFolder(m.ctx, box.Name, full)
 		if errors.Is(err, imapread.ErrNoFolder) {
@@ -422,7 +419,7 @@ func (m *mailboxes) update(c *jmap.Call, id string, patch map[string]json.RawMes
 	if raw, ok := patch["isSubscribed"]; ok {
 		var on bool
 		if err := json.Unmarshal(raw, &on); err != nil {
-			return invalidProperty("isSubscribed", "isSubscribed must be true or false"), nil
+			return jmap.InvalidProperty("isSubscribed", "isSubscribed must be true or false"), nil
 		}
 		if on != box.Subscribed {
 			if err := m.src.Writer.Subscribe(m.ctx, box.Name, on); err != nil {
@@ -441,7 +438,7 @@ func (m *mailboxes) update(c *jmap.Call, id string, patch map[string]json.RawMes
 	return nil, nil
 }
 
-func (m *mailboxes) destroy(c *jmap.Call, id string, removeEmails bool) (string, *setError, error) {
+func (m *mailboxes) destroy(c *jmap.Call, id string, removeEmails bool) (string, *jmap.SetError, error) {
 	resolved, ok := c.ResolveID(id)
 	if !ok {
 		return "", errNotFound, nil
@@ -452,9 +449,9 @@ func (m *mailboxes) destroy(c *jmap.Call, id string, removeEmails bool) (string,
 	}
 	switch {
 	case box.Role == "inbox":
-		return "", &setError{Type: "forbidden", Description: "the inbox cannot be destroyed"}, nil
+		return "", &jmap.SetError{Type: "forbidden", Description: "the inbox cannot be destroyed"}, nil
 	case m.children(box.Name):
-		return "", &setError{Type: "mailboxHasChild", Description: "the mailbox holds other mailboxes"}, nil
+		return "", &jmap.SetError{Type: "mailboxHasChild", Description: "the mailbox holds other mailboxes"}, nil
 	}
 	if !removeEmails {
 		// Deleting a folder deletes what is in it, and the index may not
@@ -468,7 +465,7 @@ func (m *mailboxes) destroy(c *jmap.Call, id string, removeEmails bool) (string,
 			return "", nil, err
 		case held:
 			m.stale(box.Name)
-			return "", &setError{Type: "mailboxHasEmail", Description: "the mailbox holds messages; set onDestroyRemoveEmails to destroy them with it"}, nil
+			return "", &jmap.SetError{Type: "mailboxHasEmail", Description: "the mailbox holds messages; set onDestroyRemoveEmails to destroy them with it"}, nil
 		}
 	}
 	err := m.src.Writer.DeleteFolder(m.ctx, box.Name)
@@ -489,15 +486,15 @@ func (m *mailboxes) destroy(c *jmap.Call, id string, removeEmails bool) (string,
 
 // refusedFolder is refused for a change to a folder, where the server's
 // response code can say more precisely what is wrong.
-func refusedFolder(err error, what string) *setError {
+func refusedFolder(err error, what string) *jmap.SetError {
 	serr := refused(err, what)
 	var r *imapread.Refusal
 	if errors.As(err, &r) {
 		switch r.Code {
 		case imap.ResponseCodeAlreadyExists:
-			return invalidProperty("name", "there is a folder with that name on the mail server already")
+			return jmap.InvalidProperty("name", "there is a folder with that name on the mail server already")
 		case imap.ResponseCodeHasChildren:
-			return &setError{Type: "mailboxHasChild", Description: serr.Description}
+			return &jmap.SetError{Type: "mailboxHasChild", Description: serr.Description}
 		}
 	}
 	return serr
@@ -526,5 +523,3 @@ func (m *mailboxes) stale(folder string) {
 		m.src.Changed(folder)
 	}
 }
-
-func isNull(raw json.RawMessage) bool { return strings.TrimSpace(string(raw)) == "null" }

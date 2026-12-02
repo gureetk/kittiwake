@@ -51,7 +51,7 @@ func TestMailboxGet(t *testing.T) {
 	if inbox["isSubscribed"] != true || sent["isSubscribed"] != false {
 		t.Errorf("subscriptions %v %v", inbox["isSubscribed"], sent["isSubscribed"])
 	}
-	if r := inbox["myRights"].(map[string]any); r["mayReadItems"] != true || r["mayAddItems"] != false || r["mayDelete"] != false {
+	if r := inbox["myRights"].(map[string]any); r["mayReadItems"] != true || r["mayAddItems"] != true || r["mayDelete"] != false {
 		t.Errorf("rights %v", r)
 	}
 	if inbox["sortOrder"].(float64) >= sent["sortOrder"].(float64) || sent["sortOrder"].(float64) >= garden["sortOrder"].(float64) {

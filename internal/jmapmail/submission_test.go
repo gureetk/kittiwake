@@ -20,7 +20,7 @@ import (
 
 func newSendingFixture(t *testing.T) *fixture {
 	t.Helper()
-	return newFixtureWith(t, fixtureOptions{writable: true, sending: true})
+	return newFixtureWith(t, fixtureOptions{sending: true})
 }
 
 // drafts makes a Drafts folder and returns its id.
@@ -770,12 +770,6 @@ func TestSendingNotSetUp(t *testing.T) {
 	_, out = s.call("Mailbox/get", map[string]any{"ids": []string{s.mailbox("INBOX")}})
 	if rights := out["list"].([]any)[0].(map[string]any)["myRights"].(map[string]any); rights["maySubmit"] != true {
 		t.Errorf("rights with a sender %v", rights)
-	}
-
-	r := newFixture(t)
-	name, out := r.call("EmailSubmission/set", map[string]any{"destroy": []string{"s1"}})
-	if name != "error" || out["type"] != "accountReadOnly" {
-		t.Errorf("a read-only account: %s %v", name, out)
 	}
 }
 

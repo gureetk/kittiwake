@@ -55,7 +55,7 @@ func (f *fixture) blob(data string) string {
 }
 
 func TestUpload(t *testing.T) {
-	f := newFixtureWith(t, fixtureOptions{writable: true, limits: func() jmap.Limits {
+	f := newFixtureWith(t, fixtureOptions{limits: func() jmap.Limits {
 		l := jmap.DefaultLimits
 		l.MaxSizeUpload = 1000
 		return l
@@ -84,11 +84,6 @@ func TestUpload(t *testing.T) {
 	}
 	if status, _ := f.upload("", make([]byte, 1001)); status != http.StatusRequestEntityTooLarge {
 		t.Errorf("past the limit: %d", status)
-	}
-
-	ro := newFixture(t)
-	if status, _ := ro.upload("text/plain", []byte("x")); status != http.StatusForbidden {
-		t.Errorf("to a read-only account: %d", status)
 	}
 }
 
@@ -192,10 +187,6 @@ func TestEmailImportRefuses(t *testing.T) {
 	}
 	if name, out := f.call("Email/import", map[string]any{"ifInState": "nonsense", "emails": map[string]any{}}); errorType(name, out) != "stateMismatch" {
 		t.Errorf("a wrong ifInState: %s %v", name, out)
-	}
-	ro := newFixture(t)
-	if name, out := ro.call("Email/import", map[string]any{"emails": map[string]any{}}); errorType(name, out) != "accountReadOnly" {
-		t.Errorf("a read-only account: %s %v", name, out)
 	}
 }
 

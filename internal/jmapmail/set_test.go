@@ -319,23 +319,12 @@ func TestEmailSetRenumbered(t *testing.T) {
 	}
 }
 
-func TestEmailSetReadOnly(t *testing.T) {
-	f := newFixture(t)
-	name, out := f.call("Email/set", map[string]any{"update": map[string]any{f.id("plain"): map[string]any{"keywords/$seen": true}}})
-	if errorType(name, out) != "accountReadOnly" {
-		t.Errorf("Email/set on an account without a writer: %s %v", name, out)
-	}
-	_, boxes := f.call("Mailbox/get", map[string]any{"ids": []string{f.mailbox("INBOX")}})
-	rights := boxes["list"].([]any)[0].(map[string]any)["myRights"].(map[string]any)
-	if rights["maySetSeen"] != false || rights["mayRemoveItems"] != false {
-		t.Errorf("rights %v", rights)
-	}
-
+func TestTheInboxRights(t *testing.T) {
 	w := newWritableFixture(t)
-	_, boxes = w.call("Mailbox/get", map[string]any{"ids": []string{w.mailbox("INBOX")}})
-	rights = boxes["list"].([]any)[0].(map[string]any)["myRights"].(map[string]any)
+	_, boxes := w.call("Mailbox/get", map[string]any{"ids": []string{w.mailbox("INBOX")}})
+	rights := boxes["list"].([]any)[0].(map[string]any)["myRights"].(map[string]any)
 	if rights["maySetSeen"] != true || rights["mayAddItems"] != true || rights["mayRename"] != false || rights["mayCreateChild"] != true {
-		t.Errorf("rights on a writable account's inbox %v", rights)
+		t.Errorf("rights on the inbox %v", rights)
 	}
 }
 

@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"maps"
 	"slices"
 	"sort"
@@ -21,26 +20,7 @@ import (
 // imapSystem names the IMAP flag behind each system keyword.
 var imapSystem = map[string]string{"$seen": `\Seen`, "$flagged": `\Flagged`, "$answered": `\Answered`, "$draft": `\Draft`}
 
-// setError is a JMAP SetError (RFC 8620, section 5.3), with the extra
-// properties some types carry (RFC 8621, 7.5).
-type setError struct {
-	Type        string   `json:"type"`
-	Description string   `json:"description,omitempty"`
-	Properties  []string `json:"properties,omitempty"`
-
-	MaxSize           int64    `json:"maxSize,omitempty"`
-	MaxRecipients     int      `json:"maxRecipients,omitempty"`
-	InvalidRecipients []string `json:"invalidRecipients,omitempty"`
-}
-
-func invalidProperty(property, format string, args ...any) *setError {
-	return &setError{Type: "invalidProperties", Properties: []string{property}, Description: fmt.Sprintf(format, args...)}
-}
-
-var (
-	errNotFound = &setError{Type: "notFound"}
-	readOnly    = &jmap.MethodError{Type: "accountReadOnly"}
-)
+var errNotFound = &jmap.SetError{Type: "notFound"}
 
 // refused returns the SetError for a change the mail server declined, and
 // nil for any other failure. A server that says no has answered: trying
@@ -48,12 +28,12 @@ var (
 // reached, would get the same answer for ever. what says what was asked of
 // it, as in "add the message". The server's own explanation goes to the
 // client, whose mailbox it is about, and nowhere else.
-func refused(err error, what string) *setError {
+func refused(err error, what string) *jmap.SetError {
 	var r *imapread.Refusal
 	if !errors.As(err, &r) {
 		return nil
 	}
-	e := &setError{Type: "forbidden", Description: "the mail server would not " + what}
+	e := &jmap.SetError{Type: "forbidden", Description: "the mail server would not " + what}
 	switch r.Code {
 	case imap.ResponseCodeOverQuota:
 		e.Type = "overQuota"
@@ -96,9 +76,6 @@ func emailSet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (any, error
 	if err != nil {
 		return nil, err
 	}
-	if src.Writer == nil {
-		return nil, readOnly
-	}
 	if len(args.Create)+len(args.Update)+len(args.Destroy) > limits.MaxObjectsInSet {
 		return nil, &jmap.MethodError{Type: "requestTooLarge"}
 	}
@@ -119,7 +96,7 @@ func emailSet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (any, error
 	}
 
 	created := map[string]any{}
-	notCreated := map[string]*setError{}
+	notCreated := map[string]*jmap.SetError{}
 	for _, k := range slices.Sorted(maps.Keys(args.Create)) {
 		obj, serr, err := createEmail(ctx, src, byID, args.Create[k], limits.MaxSizeUpload)
 		if err != nil {
@@ -164,9 +141,9 @@ func emailSet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (any, error
 	for _, id := range args.Destroy {
 		destroying[ids[id]] = true
 	}
-	w := &writer{ctx: ctx, src: src, boxes: byID, failed: map[string]*setError{}}
+	w := &writer{ctx: ctx, src: src, boxes: byID, failed: map[string]*jmap.SetError{}}
 	var changes []change
-	notUpdated := map[string]*setError{}
+	notUpdated := map[string]*jmap.SetError{}
 	for _, id := range slices.Sorted(maps.Keys(args.Update)) {
 		e, ok := emails[ids[id]]
 		if !ok {
@@ -183,7 +160,7 @@ func emailSet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (any, error
 		}
 	}
 	var doomed []store.Email
-	notDestroyed := map[string]*setError{}
+	notDestroyed := map[string]*jmap.SetError{}
 	for _, id := range args.Destroy {
 		e, ok := emails[ids[id]]
 		if !ok {
@@ -234,17 +211,17 @@ func emailSet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (any, error
 		"accountId":    args.AccountID,
 		"oldState":     oldState,
 		"newState":     newState,
-		"created":      nullIfEmpty(created),
-		"updated":      nullIfEmpty(updated),
-		"destroyed":    nullIfEmptyList(destroyed),
-		"notCreated":   nullIfEmpty(notCreated),
-		"notUpdated":   nullIfEmpty(notUpdated),
-		"notDestroyed": nullIfEmpty(notDestroyed),
+		"created":      jmap.NullIfEmpty(created),
+		"updated":      jmap.NullIfEmpty(updated),
+		"destroyed":    jmap.NullIfEmptyList(destroyed),
+		"notCreated":   jmap.NullIfEmpty(notCreated),
+		"notUpdated":   jmap.NullIfEmpty(notUpdated),
+		"notDestroyed": jmap.NullIfEmpty(notDestroyed),
 	}, nil
 }
 
 // planUpdate works out what a patch asks of a message.
-func planUpdate(e store.Email, patch map[string]json.RawMessage, boxes map[string]store.Mailbox) (change, *setError) {
+func planUpdate(e store.Email, patch map[string]json.RawMessage, boxes map[string]store.Mailbox) (change, *jmap.SetError) {
 	ch := change{email: e, keywords: keywords(e), mailbox: e.MailboxID}
 	mailboxes := map[string]bool{e.MailboxID: true}
 	whole := map[string]bool{}
@@ -254,18 +231,18 @@ func planUpdate(e store.Email, patch map[string]json.RawMessage, boxes map[strin
 		switch prop {
 		case "keywords", "mailboxIds":
 		default:
-			return ch, invalidProperty(prop, "%s cannot be changed", prop)
+			return ch, jmap.InvalidProperty(prop, "%s cannot be changed", prop)
 		}
 		if !deep {
 			whole[prop] = true
 			var set map[string]bool
 			if err := json.Unmarshal(value, &set); err != nil || set == nil {
-				return ch, invalidProperty(prop, "%s must be an object whose values are true", prop)
+				return ch, jmap.InvalidProperty(prop, "%s must be an object whose values are true", prop)
 			}
 			next := map[string]bool{}
 			for k, v := range set {
 				if !v {
-					return ch, invalidProperty(prop, "%s must be an object whose values are true", prop)
+					return ch, jmap.InvalidProperty(prop, "%s must be an object whose values are true", prop)
 				}
 				next[k] = true
 			}
@@ -275,8 +252,8 @@ func planUpdate(e store.Email, patch map[string]json.RawMessage, boxes map[strin
 					ch.keywords[strings.ToLower(k)] = true
 				}
 				for k := range next {
-					if !validKeyword(k) {
-						return ch, invalidProperty(prop, "%q is not a valid keyword", k)
+					if !store.ValidKeyword(k) {
+						return ch, jmap.InvalidProperty(prop, "%q is not a valid keyword", k)
 					}
 				}
 			} else {
@@ -285,23 +262,23 @@ func planUpdate(e store.Email, patch map[string]json.RawMessage, boxes map[strin
 			continue
 		}
 		if whole[prop] {
-			return ch, &setError{Type: "invalidPatch", Description: prop + " is given whole and in part"}
+			return ch, &jmap.SetError{Type: "invalidPatch", Description: prop + " is given whole and in part"}
 		}
 		key := strings.NewReplacer("~1", "/", "~0", "~").Replace(rest)
 		if strings.Contains(rest, "/") {
-			return ch, &setError{Type: "invalidPatch", Description: path + " goes too deep"}
+			return ch, &jmap.SetError{Type: "invalidPatch", Description: path + " goes too deep"}
 		}
 		var on bool
 		switch {
 		case bytes.Equal(bytes.TrimSpace(value), []byte("null")):
 		case json.Unmarshal(value, &on) == nil && on:
 		default:
-			return ch, &setError{Type: "invalidPatch", Description: path + " must be true or null"}
+			return ch, &jmap.SetError{Type: "invalidPatch", Description: path + " must be true or null"}
 		}
 		if prop == "keywords" {
 			key = strings.ToLower(key)
-			if !validKeyword(key) {
-				return ch, invalidProperty(prop, "%q is not a valid keyword", key)
+			if !store.ValidKeyword(key) {
+				return ch, jmap.InvalidProperty(prop, "%q is not a valid keyword", key)
 			}
 			setOrDelete(ch.keywords, key, on)
 		} else {
@@ -311,16 +288,16 @@ func planUpdate(e store.Email, patch map[string]json.RawMessage, boxes map[strin
 
 	switch len(mailboxes) {
 	case 0:
-		return ch, invalidProperty("mailboxIds", "a message has to be in a mailbox")
+		return ch, jmap.InvalidProperty("mailboxIds", "a message has to be in a mailbox")
 	case 1:
 	default:
-		return ch, &setError{Type: "tooManyMailboxes", Properties: []string{"mailboxIds"},
+		return ch, &jmap.SetError{Type: "tooManyMailboxes", Properties: []string{"mailboxIds"},
 			Description: "a message is in one mailbox at a time here, as IMAP keeps it in one folder"}
 	}
 	for id := range mailboxes {
 		b, ok := boxes[id]
 		if !ok || !b.Selectable {
-			return ch, invalidProperty("mailboxIds", "there is no mailbox %q to put a message in", id)
+			return ch, jmap.InvalidProperty("mailboxIds", "there is no mailbox %q to put a message in", id)
 		}
 		ch.mailbox = id
 	}
@@ -335,20 +312,6 @@ func setOrDelete(m map[string]bool, k string, on bool) {
 	}
 }
 
-// validKeyword reports whether k may be a keyword (RFC 8621, section 4.1.1):
-// 1 to 255 visible ASCII characters other than ( ) { ] % * " and \.
-func validKeyword(k string) bool {
-	if len(k) == 0 || len(k) > 255 {
-		return false
-	}
-	for i := 0; i < len(k); i++ {
-		if c := k[i]; c <= ' ' || c >= 0x7f || strings.IndexByte(`(){]%*"\`, c) >= 0 {
-			return false
-		}
-	}
-	return true
-}
-
 // writer carries out the changes of one Email/set on the server, and
 // gathers what it did for the index.
 type writer struct {
@@ -356,7 +319,7 @@ type writer struct {
 	src     *Source
 	boxes   map[string]store.Mailbox
 	written store.Written
-	failed  map[string]*setError // by message id
+	failed  map[string]*jmap.SetError // by message id
 }
 
 // flagGroup is messages in one folder getting the same flags added and
@@ -562,18 +525,4 @@ func sortedGroups(groups map[flagGroup][]change) []flagGroup {
 		return a.folder+"\x00"+a.add+"\x00"+a.remove < b.folder+"\x00"+b.add+"\x00"+b.remove
 	})
 	return keys
-}
-
-func nullIfEmpty[V any](m map[string]V) any {
-	if len(m) == 0 {
-		return nil
-	}
-	return m
-}
-
-func nullIfEmptyList(list []string) any {
-	if len(list) == 0 {
-		return nil
-	}
-	return list
 }

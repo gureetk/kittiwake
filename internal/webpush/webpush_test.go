@@ -7,6 +7,8 @@ import (
 	"encoding/base64"
 	"strings"
 	"testing"
+
+	"github.com/gureetk/kittiwake/internal/pushtest"
 )
 
 // The example in RFC 8291 section 5, with the intermediate values of its
@@ -81,7 +83,7 @@ func TestRFCExample(t *testing.T) {
 		t.Errorf("body\n%s\nwant\n%s", got, rfcBody)
 	}
 
-	plain, err := Decrypt(private(t, rfcUAPrivate), keys.Auth, b64(t, rfcBody))
+	plain, err := pushtest.Decrypt(private(t, rfcUAPrivate), keys.Auth, b64(t, rfcBody))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +120,7 @@ func TestRoundTrip(t *testing.T) {
 		if len(body) > recordSize {
 			t.Errorf("%d octets became a body of %d, more than a push server has to take", n, len(body))
 		}
-		plain, err := Decrypt(priv, keys.Auth, body)
+		plain, err := pushtest.Decrypt(priv, keys.Auth, body)
 		if err != nil {
 			t.Fatalf("%d octets: %v", n, err)
 		}
@@ -154,7 +156,7 @@ func TestOnlyTheDeviceReads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Decrypt(other, otherKeys.Auth, body); err == nil {
+	if _, err := pushtest.Decrypt(other, otherKeys.Auth, body); err == nil {
 		t.Error("another device's key decrypted the message")
 	}
 
@@ -165,11 +167,11 @@ func TestOnlyTheDeviceReads(t *testing.T) {
 	}
 	wrongAuth := bytes.Clone(keys.Auth)
 	wrongAuth[0] ^= 1
-	if _, err := Decrypt(priv, wrongAuth, body); err == nil {
+	if _, err := pushtest.Decrypt(priv, wrongAuth, body); err == nil {
 		t.Error("the wrong authentication secret decrypted the message")
 	}
 	body[len(body)-1] ^= 1
-	if _, err := Decrypt(priv, keys.Auth, body); err == nil {
+	if _, err := pushtest.Decrypt(priv, keys.Auth, body); err == nil {
 		t.Error("a changed body decrypted")
 	}
 }
@@ -234,7 +236,7 @@ func TestDecryptRejectsMalformed(t *testing.T) {
 		"short key":      append(append(bytes.Clone(body[:saltLen+4]), 70), body[saltLen+5:]...),
 		"cut off record": body[:len(body)-1],
 	} {
-		if _, err := Decrypt(priv, keys.Auth, b); err == nil {
+		if _, err := pushtest.Decrypt(priv, keys.Auth, b); err == nil {
 			t.Errorf("%s: decrypted", name)
 		}
 	}

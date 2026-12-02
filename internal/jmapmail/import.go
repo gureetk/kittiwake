@@ -34,8 +34,8 @@ func upload(limits jmap.Limits) jmap.Handler {
 			return
 		}
 		src := source(a)
-		if src == nil || src.Writer == nil {
-			http.Error(w, "the account is read-only", http.StatusForbidden)
+		if src == nil {
+			http.Error(w, "the account takes no uploads", http.StatusForbidden)
 			return
 		}
 		select {
@@ -116,9 +116,6 @@ func emailImport(ctx context.Context, c *jmap.Call, limits jmap.Limits) (any, er
 	if err != nil {
 		return nil, err
 	}
-	if src.Writer == nil {
-		return nil, readOnly
-	}
 	if len(args.Emails) > limits.MaxObjectsInSet {
 		return nil, &jmap.MethodError{Type: "requestTooLarge"}
 	}
@@ -139,7 +136,7 @@ func emailImport(ctx context.Context, c *jmap.Call, limits jmap.Limits) (any, er
 	}
 
 	created := map[string]any{}
-	notCreated := map[string]*setError{}
+	notCreated := map[string]*jmap.SetError{}
 	for _, cid := range slices.Sorted(maps.Keys(args.Emails)) {
 		obj, serr, err := importOne(ctx, src, byID, args.Emails[cid])
 		if err != nil {
@@ -160,14 +157,14 @@ func emailImport(ctx context.Context, c *jmap.Call, limits jmap.Limits) (any, er
 		"accountId":  args.AccountID,
 		"oldState":   oldState,
 		"newState":   newState,
-		"created":    nullIfEmpty(created),
-		"notCreated": nullIfEmpty(notCreated),
+		"created":    jmap.NullIfEmpty(created),
+		"notCreated": jmap.NullIfEmpty(notCreated),
 	}, nil
 }
 
 // importOne adds one message to its folder and returns it as Email/import
 // reports it.
-func importOne(ctx context.Context, src *Source, boxes map[string]store.Mailbox, raw json.RawMessage) (map[string]any, *setError, error) {
+func importOne(ctx context.Context, src *Source, boxes map[string]store.Mailbox, raw json.RawMessage) (map[string]any, *jmap.SetError, error) {
 	var e struct {
 		BlobID     string          `json:"blobId"`
 		MailboxIDs map[string]bool `json:"mailboxIds"`
@@ -175,23 +172,23 @@ func importOne(ctx context.Context, src *Source, boxes map[string]store.Mailbox,
 		ReceivedAt *string         `json:"receivedAt"`
 	}
 	if err := json.Unmarshal(raw, &e); err != nil {
-		return nil, &setError{Type: "invalidProperties", Description: "an EmailImport is an object with blobId, mailboxIds, keywords and receivedAt"}, nil
+		return nil, &jmap.SetError{Type: "invalidProperties", Description: "an EmailImport is an object with blobId, mailboxIds, keywords and receivedAt"}, nil
 	}
 	if len(e.MailboxIDs) != 1 {
-		return nil, invalidProperty("mailboxIds", "a message is imported into exactly one mailbox here"), nil
+		return nil, jmap.InvalidProperty("mailboxIds", "a message is imported into exactly one mailbox here"), nil
 	}
 	var box store.Mailbox
 	for id, on := range e.MailboxIDs {
 		b, ok := boxes[id]
 		if !on || !ok || !b.Selectable {
-			return nil, invalidProperty("mailboxIds", "there is no mailbox %q to put a message in", id), nil
+			return nil, jmap.InvalidProperty("mailboxIds", "there is no mailbox %q to put a message in", id), nil
 		}
 		box = b
 	}
 	kw := map[string]bool{}
 	for k, on := range e.Keywords {
-		if !on || !validKeyword(k) {
-			return nil, invalidProperty("keywords", "%q is not a valid keyword", k), nil
+		if !on || !store.ValidKeyword(k) {
+			return nil, jmap.InvalidProperty("keywords", "%q is not a valid keyword", k), nil
 		}
 		kw[strings.ToLower(k)] = true
 	}
@@ -199,21 +196,21 @@ func importOne(ctx context.Context, src *Source, boxes map[string]store.Mailbox,
 	if e.ReceivedAt != nil {
 		t, err := time.Parse(time.RFC3339, *e.ReceivedAt)
 		if err != nil {
-			return nil, invalidProperty("receivedAt", "receivedAt must be a UTCDate"), nil
+			return nil, jmap.InvalidProperty("receivedAt", "receivedAt must be a UTCDate"), nil
 		}
 		received = t.UTC()
 	}
 
 	up, err := src.Index.Upload(ctx, e.BlobID)
 	if errors.Is(err, store.ErrNoUpload) {
-		return nil, &setError{Type: "blobNotFound", Description: "no upload with that id; uploads are kept for a day"}, nil
+		return nil, &jmap.SetError{Type: "blobNotFound", Description: "no upload with that id; uploads are kept for a day"}, nil
 	}
 	if err != nil {
 		return nil, nil, err
 	}
 	messageID, ok := checkMessage(up.Data)
 	if !ok {
-		return nil, &setError{Type: "invalidEmail", Description: "the blob is not a message: it has no header, or no blank line after it"}, nil
+		return nil, &jmap.SetError{Type: "invalidEmail", Description: "the blob is not a message: it has no header, or no blank line after it"}, nil
 	}
 
 	return addMessage(ctx, src, box, kw, received, up.Data, messageID)

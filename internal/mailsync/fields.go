@@ -148,7 +148,7 @@ func flags(imapFlags []string) (system store.Flags, keywords []string, deleted b
 			// Neither has a keyword that a JMAP client would take for one,
 			// such as $seen: the index leaves those out.
 			k := strings.ToLower(f)
-			if _, system := store.SystemKeywords[k]; !system && f != "" && f[0] != '\\' && validKeyword(f) {
+			if _, system := store.SystemKeywords[k]; !system && f != "" && f[0] != '\\' && store.ValidKeyword(f) {
 				keywords = append(keywords, k)
 			}
 		}
@@ -157,19 +157,4 @@ func flags(imapFlags []string) (system store.Flags, keywords []string, deleted b
 	// a message would count as changed at every sync.
 	slices.Sort(keywords)
 	return system, slices.Compact(keywords), deleted
-}
-
-// validKeyword reports whether a keyword can be given to a JMAP client: 1
-// to 255 visible ASCII characters other than ( ) { ] % * " and \.
-func validKeyword(k string) bool {
-	if len(k) == 0 || len(k) > 255 {
-		return false
-	}
-	for i := 0; i < len(k); i++ {
-		c := k[i]
-		if c <= ' ' || c >= 0x7f || strings.IndexByte(`(){]%*"\`, c) >= 0 {
-			return false
-		}
-	}
-	return true
 }

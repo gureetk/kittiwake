@@ -17,7 +17,7 @@ type filterOperator struct {
 // operator, which is AND, OR or NOT, or else the fields of a condition.
 // Null is a condition with no fields.
 func filterNode(raw json.RawMessage, depth int) (*filterOperator, map[string]json.RawMessage, error) {
-	if len(raw) == 0 || isNull(raw) {
+	if len(raw) == 0 || jmap.IsNull(raw) {
 		return nil, nil, nil
 	}
 	if depth > maxFilterDepth {

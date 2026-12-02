@@ -37,6 +37,24 @@ func (e *MethodError) MarshalJSON() ([]byte, error) {
 	return json.Marshal(obj)
 }
 
+// SetError is a JMAP SetError (RFC 8620, section 5.3), with the extra
+// properties some types carry (RFC 8621, 7.5).
+type SetError struct {
+	Type        string   `json:"type"`
+	Description string   `json:"description,omitempty"`
+	Properties  []string `json:"properties,omitempty"`
+
+	MaxSize           int64    `json:"maxSize,omitempty"`
+	MaxRecipients     int      `json:"maxRecipients,omitempty"`
+	InvalidRecipients []string `json:"invalidRecipients,omitempty"`
+}
+
+// InvalidProperty returns the SetError for an object with a bad value of
+// property.
+func InvalidProperty(property, format string, args ...any) *SetError {
+	return &SetError{Type: "invalidProperties", Properties: []string{property}, Description: fmt.Sprintf(format, args...)}
+}
+
 // Method-level errors used across methods.
 func errInvalidArguments(format string, args ...any) *MethodError {
 	return &MethodError{Type: "invalidArguments", Description: fmt.Sprintf(format, args...)}

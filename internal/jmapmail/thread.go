@@ -2,6 +2,7 @@ package jmapmail
 
 import (
 	"context"
+	"maps"
 	"slices"
 
 	"github.com/gureetk/kittiwake/internal/jmap"
@@ -23,16 +24,9 @@ func threadGet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (any, erro
 	if err != nil {
 		return nil, err
 	}
-	list := []map[string]any{}
-	notFound := []string{}
-	for _, id := range *args.IDs {
-		emails, ok := threads[id]
-		switch {
-		case ok && !slices.ContainsFunc(list, func(t map[string]any) bool { return t["id"] == id }):
-			list = append(list, map[string]any{"id": id, "emailIds": emails})
-		case !ok && !slices.Contains(notFound, id):
-			notFound = append(notFound, id)
-		}
-	}
+	// A thread has these two properties alone, and both are always given.
+	list, notFound := getList(args.IDs, []string{"id", "emailIds"}, slices.Collect(maps.Keys(threads)), func(id string) map[string]any {
+		return map[string]any{"id": id, "emailIds": threads[id]}
+	})
 	return map[string]any{"accountId": args.AccountID, "state": state, "list": list, "notFound": notFound}, nil
 }

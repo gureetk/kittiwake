@@ -27,7 +27,7 @@ func (f *fixture) fetches() int {
 // message is built: the parts past it are not even fetched.
 func TestCreateIsHeldToTheSizeAllowed(t *testing.T) {
 	const allowed = 4000
-	f := newFixtureWith(t, fixtureOptions{writable: true, limits: func() jmap.Limits {
+	f := newFixtureWith(t, fixtureOptions{limits: func() jmap.Limits {
 		l := jmap.DefaultLimits
 		l.MaxSizeUpload = allowed
 		return l
