@@ -44,6 +44,11 @@ func BenchmarkAtSize(b *testing.B) {
 	if err := a.Apply(ctx, &Batch{Folders: list}); err != nil {
 		b.Fatal(err)
 	}
+	// Where a client stands that signed in before the first sync.
+	start, err := a.State(ctx, TypeEmail)
+	if err != nil {
+		b.Fatal(err)
+	}
 	header := make([]byte, 1500) // about what is kept of a message
 	uid := make(map[string]uint32)
 	// addBatch brings in the messages from the done-th on, as a first sync
@@ -145,6 +150,56 @@ func BenchmarkAtSize(b *testing.B) {
 	}
 	run("Threads50", func(int) error { _, _, err := a.Threads(ctx, threads); return err })
 	run("Folder", func(int) error { _, _, err := a.Folder(ctx, "INBOX"); return err })
+	// A client that signed in before the first sync catches up, 500
+	// changes at a time: the first page, and every page.
+	run("ChangesFirstPage", func(int) error {
+		ch, err := a.Changes(ctx, TypeEmail, start, 500)
+		if err == nil && len(ch.Created) != 500 {
+			err = fmt.Errorf("%d created", len(ch.Created))
+		}
+		return err
+	})
+	run("ChangesAllPages", func(int) error {
+		since, n := start, 0
+		for {
+			ch, err := a.Changes(ctx, TypeEmail, since, 500)
+			if err != nil {
+				return err
+			}
+			n += len(ch.Created)
+			if since = ch.NewState; !ch.HasMore {
+				break
+			}
+		}
+		if n != messages {
+			return fmt.Errorf("%d created", n)
+		}
+		return nil
+	})
+	// After a change to something the counts do not depend on, and with
+	// several clients asking at once after a change.
+	run("MailboxCountsAfterASubmission", func(int) error {
+		if _, err := a.AddSubmission(ctx, Submission{Identity: "i", Email: ids[0], Thread: "t"}); err != nil {
+			return err
+		}
+		_, _, _, err := a.MailboxCounts(ctx)
+		return err
+	})
+	run("MailboxCountsAfterAChangeFourAtOnce", func(int) error {
+		st.mu.Lock()
+		clear(st.counts)
+		st.mu.Unlock()
+		errs := make(chan error, 4)
+		for range 4 {
+			go func() { _, _, _, err := a.MailboxCounts(ctx); errs <- err }()
+		}
+		for range 4 {
+			if err := <-errs; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 	run("RecordFlags", func(i int) error {
 		return a.Record(ctx, &Written{Flags: []WrittenFlags{{ID: ids[i%len(ids)], Flags: Flags(i % 16)}}})
 	})

@@ -65,23 +65,32 @@ func TestOpenKeepsTheLogPrivate(t *testing.T) {
 }
 
 // A log left behind readable, by a Kittiwake from before this one that
-// was killed, is made private when the index is opened.
+// was killed, is made private when the index is opened, and so is an index
+// readable by others, as one copied back from a backup can be.
 func TestOpenMakesAnOldLogPrivate(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "index.db")
+	key := NewKey()
+	st, err := Open(path, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
 	for _, name := range []string{path + "-wal", path + "-shm"} {
 		if err := os.WriteFile(name, nil, 0o644); err != nil {
 			t.Fatal(err)
 		}
+	}
+	for _, name := range []string{path, path + "-wal", path + "-shm"} {
 		if err := os.Chmod(name, 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
-	st, err := Open(path, NewKey())
+	st, err = Open(path, key)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	for _, name := range []string{path + "-wal", path + "-shm"} {
+	for _, name := range []string{path, path + "-wal", path + "-shm"} {
 		info, err := os.Stat(name)
 		if err != nil {
 			t.Fatal(err)

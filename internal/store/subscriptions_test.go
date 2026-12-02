@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -253,5 +254,46 @@ func TestChangedAndStates(t *testing.T) {
 	}
 	if read.Email == arrived.Email || read.EmailDelivery != arrived.EmailDelivery {
 		t.Errorf("states after a flag change: %+v, before %+v", read, arrived)
+	}
+}
+
+// The delivery state stays where it is when the newest message is deleted
+// and the log then forgets it, which takes the deletion of as many others
+// as the log keeps track of after it, and moves on with the next message.
+func TestDeliveryStateOutlivesTheNewestMessage(t *testing.T) {
+	ctx := context.Background()
+	st, a := open(t)
+	st.tombstones = 2
+	var older []NewEmail
+	for uid := uint32(1); uid <= 4; uid++ {
+		older = append(older, newEmail(uid, fmt.Sprintf("<%d@example.org>", uid)))
+	}
+	apply(t, a, &Batch{Folders: inbox(), Syncs: []FolderSync{{Name: "INBOX", UIDValidity: 1, SyncedUID: 4, Added: older}}})
+	apply(t, a, &Batch{Syncs: []FolderSync{{Name: "INBOX", UIDValidity: 1, SyncedUID: 5, Added: []NewEmail{newEmail(5, "<5@example.org>")}}}})
+	delivery := func() string {
+		t.Helper()
+		s, err := a.States(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s.EmailDelivery
+	}
+	arrived := delivery()
+
+	apply(t, a, &Batch{Syncs: []FolderSync{{Name: "INBOX", UIDValidity: 1, SyncedUID: 5, Vanished: []uint32{5}}}})
+	for uid := uint32(1); uid <= 3; uid++ {
+		apply(t, a, &Batch{Syncs: []FolderSync{{Name: "INBOX", UIDValidity: 1, SyncedUID: 5, Vanished: []uint32{uid}}}})
+	}
+	if got := delivery(); got != arrived {
+		t.Errorf("delivery state %s after deletions, want %s as before them", got, arrived)
+	}
+	// The log has still forgotten what it keeps no track of.
+	if n := count(t, st, "SELECT count(*) FROM changes WHERE account = ? AND type = ? AND destroyed = 1", a.key, TypeEmail); n > 3 {
+		t.Errorf("%d destroyed messages in the log", n)
+	}
+
+	apply(t, a, &Batch{Syncs: []FolderSync{{Name: "INBOX", UIDValidity: 1, SyncedUID: 6, Added: []NewEmail{newEmail(6, "<6@example.org>")}}}})
+	if got := delivery(); got == arrived {
+		t.Errorf("delivery state %s after new mail, as before it", got)
 	}
 }
