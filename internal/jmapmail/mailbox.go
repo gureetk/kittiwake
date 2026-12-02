@@ -2,7 +2,6 @@ package jmapmail
 
 import (
 	"context"
-	"strings"
 
 	"github.com/gureetk/kittiwake/internal/jmap"
 	"github.com/gureetk/kittiwake/internal/store"
@@ -44,32 +43,19 @@ func mailboxGet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (any, err
 	return map[string]any{"accountId": args.AccountID, "state": state, "list": list, "notFound": notFound}, nil
 }
 
-// mailboxObjects makes the JMAP Mailbox objects, by id.
-//
-// IMAP names a folder by its whole path. JMAP names it by its last part and
-// points to its parent. A folder whose parent the server does not list
-// hangs from the nearest ancestor it does, and its name keeps the parts in
-// between.
+// mailboxObjects makes the JMAP Mailbox objects, by id, each named and
+// placed under its parent as store.Places says.
 //
 // With writable, the messages in a mailbox that holds mail can be marked,
 // moved and deleted, and folders other than the inbox renamed and deleted.
 // With sending, the messages in it can be sent.
 func mailboxObjects(boxes []store.Mailbox, counts map[string]store.Counts, writable, sending bool) map[string]map[string]any {
-	byName := make(map[string]store.Mailbox, len(boxes))
-	for _, b := range boxes {
-		byName[b.Name] = b
-	}
+	places := store.Places(boxes)
 	out := make(map[string]map[string]any, len(boxes))
 	for _, b := range boxes {
-		name, parent := b.Name, any(nil)
-		if b.Delimiter != "" {
-			parts := strings.Split(b.Name, b.Delimiter)
-			for i := len(parts) - 1; i > 0; i-- {
-				if p, ok := byName[strings.Join(parts[:i], b.Delimiter)]; ok {
-					name, parent = strings.Join(parts[i:], b.Delimiter), p.ID
-					break
-				}
-			}
+		name, parent := places[b.ID].Name, any(nil)
+		if p := places[b.ID].Parent; p != "" {
+			parent = p
 		}
 		var role any
 		if b.Role != "" {

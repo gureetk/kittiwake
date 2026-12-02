@@ -274,6 +274,9 @@ func TestTheBusyStatementsUseTheirIndexes(t *testing.T) {
 		{"finding the destroyed objects to forget", pruneFind, "changes_destroyed", []any{1, TypeEmail, 10}},
 		{"forgetting them", pruneForget, "changes_destroyed", []any{1, TypeEmail, 10}},
 		{"counting", countsQuery, "COVERING INDEX emails_for_counts", []any{1, 9}},
+		{"finding the mailboxes of threads", threadMailboxes, "emails_by_thread", []any{1, `["t1","t2"]`}},
+		{"reading threads", threadsQuery, "emails_by_thread (account=? AND thread=?)", []any{1, `["t1","t2"]`}},
+		{"finding the threads of messages", threadsOfQuery, "PRIMARY KEY (account=? AND id=?)", []any{1, `["e1","e2"]`}},
 	} {
 		got := plan(t, st, c.query, c.args...)
 		if !strings.Contains(got, c.index) {

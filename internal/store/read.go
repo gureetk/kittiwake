@@ -21,6 +21,10 @@ const (
 	FlagDraft                      // \Draft, $draft
 )
 
+// unread reports whether a message with these flags counts as unread:
+// neither seen nor a draft.
+func (f Flags) unread() bool { return f&(FlagSeen|FlagDraft) == 0 }
+
 // Mailbox is a folder on the mail server as the index knows it.
 type Mailbox struct {
 	ID string
@@ -45,6 +49,39 @@ type Mailbox struct {
 	UIDValidity uint32
 	SyncedUID   uint32
 	ModSeq      uint64
+}
+
+// Place is where a client sees a mailbox: under the mailbox Parent, or at
+// the top if it is empty, by the name Name.
+type Place struct {
+	Name, Parent string
+}
+
+// Places works out the place of each mailbox, by id. IMAP names a folder
+// by its whole path. JMAP names it by its last part and points to its
+// parent. A folder whose parent the server does not list hangs from the
+// nearest ancestor it does, and its name keeps the parts in between. So
+// a folder that comes, goes or is renamed can move the folders below it.
+func Places(boxes []Mailbox) map[string]Place {
+	byName := make(map[string]string, len(boxes))
+	for _, b := range boxes {
+		byName[b.Name] = b.ID
+	}
+	out := make(map[string]Place, len(boxes))
+	for _, b := range boxes {
+		p := Place{Name: b.Name}
+		if b.Delimiter != "" {
+			parts := strings.Split(b.Name, b.Delimiter)
+			for i := len(parts) - 1; i > 0; i-- {
+				if id, ok := byName[strings.Join(parts[:i], b.Delimiter)]; ok {
+					p = Place{Name: strings.Join(parts[i:], b.Delimiter), Parent: id}
+					break
+				}
+			}
+		}
+		out[b.ID] = p
+	}
+	return out
 }
 
 // Counts are the numbers JMAP gives for a mailbox.
@@ -269,6 +306,13 @@ func (a *Account) emailsIn(ctx context.Context, tx *sql.Tx, ids []string) ([]Ema
 	return list, rows.Err()
 }
 
+// threadsQuery reads the messages of the threads in the JSON list ?2,
+// oldest first. Left to itself, SQLite reads the whole account in the
+// order of its ids and keeps the rows of those threads.
+const threadsQuery = `SELECT thread, id FROM emails INDEXED BY emails_by_thread
+WHERE account = ?1 AND thread IN (SELECT value FROM json_each(?2))
+ORDER BY received, id`
+
 // Threads returns the messages in each of the given threads that exist,
 // oldest first, and the state for threads, as of one moment.
 func (a *Account) Threads(ctx context.Context, ids []string) (map[string][]string, string, error) {
@@ -276,10 +320,7 @@ func (a *Account) Threads(ctx context.Context, ids []string) (map[string][]strin
 	var state string
 	err := a.st.read(ctx, func(tx *sql.Tx) error {
 		if len(ids) > 0 {
-			rows, err := tx.QueryContext(ctx,
-				`SELECT thread, id FROM emails
-				 WHERE account = ? AND thread IN (SELECT value FROM json_each(?))
-				 ORDER BY received, id`, a.key, jsonList(ids))
+			rows, err := tx.QueryContext(ctx, threadsQuery, a.key, jsonList(ids))
 			if err != nil {
 				return err
 			}
@@ -303,6 +344,38 @@ func (a *Account) Threads(ctx context.Context, ids []string) (map[string][]strin
 		return nil, "", err
 	}
 	return threads, state, nil
+}
+
+// threadsOfQuery reads the thread of each message in the JSON list ?2.
+// Asked for distinct threads, SQLite reads the account's whole index of
+// threads instead of looking up each message, so ThreadsOf drops repeats
+// itself.
+const threadsOfQuery = "SELECT thread FROM emails WHERE account = ?1 AND id IN (SELECT value FROM json_each(?2))"
+
+// ThreadsOf returns the threads of those of the given messages that exist,
+// each once.
+func (a *Account) ThreadsOf(ctx context.Context, ids []string) ([]string, error) {
+	var threads []string
+	seen := make(map[string]bool)
+	err := a.st.read(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, threadsOfQuery, a.key, jsonList(ids))
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var thread string
+			if err := rows.Scan(&thread); err != nil {
+				return err
+			}
+			if !seen[thread] {
+				seen[thread] = true
+				threads = append(threads, thread)
+			}
+		}
+		return rows.Err()
+	})
+	return threads, err
 }
 
 // SetSummary keeps what was worked out from a message's body, such as its

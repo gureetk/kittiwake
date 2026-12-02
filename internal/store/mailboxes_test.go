@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"slices"
 	"testing"
 )
 
@@ -81,5 +82,49 @@ func TestSetSubscribed(t *testing.T) {
 	}
 	if state(t, a, TypeMailbox) != now {
 		t.Error("unsubscribing twice moved the state")
+	}
+}
+
+// A client sees a mailbox by the last part of its name and its parent, the
+// nearest folder above it that the server lists. A folder that comes, goes
+// or is renamed into place above a mailbox changes both, and so changes
+// the mailbox.
+func TestAFolderAboveChangesTheMailboxesUnderIt(t *testing.T) {
+	_, a := open(t)
+	folder := func(name string) FolderInfo { return FolderInfo{Name: name, Delimiter: "/", Selectable: true} }
+	apply(t, a, &Batch{Folders: []FolderInfo{folder("INBOX"), folder("Projects/Garden/Seeds"), folder("Elsewhere")}})
+	ids := mailboxIDs(t, a)
+	seeds := ids["Projects/Garden/Seeds"]
+	for _, step := range []struct {
+		what string
+		do   func()
+		want []string
+	}{
+		{"a folder above made", func() {
+			apply(t, a, &Batch{Folders: []FolderInfo{folder("INBOX"), folder("Projects/Garden/Seeds"), folder("Projects"), folder("Elsewhere")}})
+		}, []string{seeds}},
+		{"another between", func() {
+			apply(t, a, &Batch{Folders: []FolderInfo{folder("INBOX"), folder("Projects/Garden/Seeds"), folder("Projects"), folder("Projects/Garden"), folder("Elsewhere")}})
+		}, []string{seeds}},
+		{"the one between gone", func() {
+			apply(t, a, &Batch{Folders: []FolderInfo{folder("INBOX"), folder("Projects/Garden/Seeds"), folder("Projects"), folder("Elsewhere")}})
+		}, []string{seeds}},
+		{"another renamed into place between", func() {
+			if err := a.RenameMailbox(context.Background(), "Elsewhere", "Projects/Garden", "/"); err != nil {
+				t.Fatal(err)
+			}
+		}, []string{seeds}},
+	} {
+		before := state(t, a, TypeMailbox)
+		step.do()
+		c := changes(t, a, TypeMailbox, before)
+		for _, id := range step.want {
+			if !slices.Contains(c.Updated, id) {
+				t.Errorf("%s: mailbox changes %+v, want %s among the updated", step.what, c, id)
+			}
+		}
+		if slices.Contains(c.Updated, ids["INBOX"]) {
+			t.Errorf("%s: the inbox, which did not change, is among the updated: %+v", step.what, c)
+		}
 	}
 }

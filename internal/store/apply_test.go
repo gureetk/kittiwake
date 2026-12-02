@@ -462,6 +462,13 @@ func TestThreads(t *testing.T) {
 	if _, ok := got["t-none"]; ok {
 		t.Fatal("a thread that does not exist was found")
 	}
+	of, err := a.ThreadsOf(context.Background(), []string{uids[1].ID, uids[4].ID, uids[3].ID, "e-none"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{thread, all[uids[4].ID].ThreadID}; !sameSet(of, want) {
+		t.Fatalf("the threads of three messages, two in one thread: %v, want %v", of, want)
+	}
 	if c := changes(t, a, TypeThread, start); len(c.Created) != 3 || len(c.Destroyed) != 0 {
 		t.Fatalf("thread changes %+v, want 3 created", c)
 	}

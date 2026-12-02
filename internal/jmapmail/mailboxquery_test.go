@@ -1,8 +1,12 @@
 package jmapmail
 
 import (
+	"fmt"
+	"math/rand/v2"
 	"slices"
 	"testing"
+
+	"github.com/emersion/go-imap/v2"
 )
 
 func TestMailboxQuery(t *testing.T) {
@@ -95,6 +99,134 @@ func TestMailboxQuery(t *testing.T) {
 	}
 	if name, out := f.call("Mailbox/queryChanges", map[string]any{"sinceQueryState": "nonsense"}); name != "error" || out["type"] != "cannotCalculateChanges" {
 		t.Errorf("a bad state: %s %v", name, out)
+	}
+}
+
+// A client that follows Mailbox/query with Mailbox/queryChanges has the
+// list a fresh query gives after every change, also when the query treats
+// the mailboxes as a tree, where a change to one moves or drops the
+// mailboxes under it, and when a folder that comes or goes above a mailbox
+// changes its name and parent.
+func TestMailboxQueryChangesFollowedByAClient(t *testing.T) {
+	for seed := range uint64(3) {
+		t.Run(fmt.Sprint(seed), func(t *testing.T) { followMailboxQueryChanges(t, seed) })
+	}
+}
+
+func followMailboxQueryChanges(t *testing.T, seed uint64) {
+	rng := rand.New(rand.NewPCG(seed, 1))
+	f := newWritableFixture(t)
+	byName := []map[string]any{{"property": "name", "isAscending": false}}
+	subscribed := map[string]any{"isSubscribed": true}
+	queries := []map[string]any{
+		{},
+		{"filter": subscribed, "filterAsTree": true},
+		{"sortAsTree": true},
+		{"sortAsTree": true, "sort": byName},
+		{"filter": subscribed, "filterAsTree": true, "sortAsTree": true, "sort": byName},
+		{"filter": map[string]any{"hasAnyRole": false}, "filterAsTree": true},
+	}
+	// A folder named Trash has that role while no folder says it has it.
+	// When it loses it, it moves among the others, and the mailbox under it
+	// with it.
+	out := f.mailboxSet(map[string]any{"create": map[string]any{
+		"a": map[string]any{"name": "Trash"},
+		"o": map[string]any{"name": "Old", "parentId": "#a"},
+	}})
+	trash, _ := out["created"].(map[string]any)["a"].(map[string]any)["id"].(string)
+	old, _ := out["created"].(map[string]any)["o"].(map[string]any)["id"].(string)
+	if old == "" || f.mailboxObject(trash)["role"] != "trash" {
+		t.Fatalf("the folder named Trash: %v", out)
+	}
+	boxes := []string{f.mailbox("INBOX"), f.mailbox("Sent"), f.mailbox("Projects/Garden"), trash, old}
+	type client struct {
+		list  []string
+		state string
+	}
+	clients := make([]client, len(queries))
+	for i, q := range queries {
+		_, out := f.call("Mailbox/query", clone(q))
+		clients[i] = client{strs(out["ids"]), out["queryState"].(string)}
+	}
+
+	made := map[string]bool{}   // the mailboxes the test made
+	parents := map[string]int{} // how many mailboxes each holds
+	parentOf := map[string]string{}
+	for round := range 30 {
+		switch round {
+		case 8:
+			// Another client makes a folder above Projects/Garden, which
+			// becomes its parent, and its name Garden.
+			f.imap.CreateFolder("Projects")
+			f.sweep()
+			boxes = append(boxes, f.mailbox("Projects"))
+		case 15:
+			// Another client makes a folder that says it is the trash.
+			f.imap.CreateSpecialFolder("Bin", imap.MailboxAttrTrash)
+			f.sweep()
+			boxes = append(boxes, f.mailbox("Bin"))
+		case 22:
+			// The folder above goes, and what was under it hangs from
+			// nothing.
+			projects := f.mailbox("Projects")
+			f.imap.HideFromList("Projects", true)
+			f.sweep()
+			boxes = slices.DeleteFunc(boxes, func(id string) bool { return id == projects })
+		}
+		switch op := rng.IntN(9); {
+		case op < 3: // a new mailbox, often under another
+			create := map[string]any{"name": fmt.Sprintf("Box %d", round), "isSubscribed": rng.IntN(2) == 0}
+			parent := ""
+			if rng.IntN(3) > 0 {
+				parent = boxes[rng.IntN(len(boxes))]
+				create["parentId"] = parent
+			}
+			out := f.mailboxSet(map[string]any{"create": map[string]any{"n": create}})
+			obj, ok := out["created"].(map[string]any)["n"].(map[string]any)
+			if !ok {
+				t.Fatalf("round %d: not created: %v", round, out)
+			}
+			id := obj["id"].(string)
+			boxes, made[id], parentOf[id] = append(boxes, id), true, parent
+			parents[parent]++
+		case op < 8: // subscribed or not
+			id := boxes[rng.IntN(len(boxes))]
+			now := f.mailboxObject(id)["isSubscribed"].(bool)
+			f.mailboxSet(map[string]any{"update": map[string]any{id: map[string]any{"isSubscribed": !now}}})
+		default: // a mailbox the test made, and that holds none, destroyed
+			for i, id := range boxes {
+				if made[id] && parents[id] == 0 {
+					f.mailboxSet(map[string]any{"destroy": []string{id}})
+					boxes = slices.Delete(boxes, i, i+1)
+					parents[parentOf[id]]--
+					break
+				}
+			}
+		}
+
+		for i, q := range queries {
+			c := &clients[i]
+			args := clone(q)
+			args["sinceQueryState"], args["calculateTotal"] = c.state, true
+			name, changes := f.call("Mailbox/queryChanges", args)
+			if name != "Mailbox/queryChanges" {
+				t.Fatalf("round %d, query %d: %s %v", round, i, name, changes)
+			}
+			_, fresh := f.call("Mailbox/query", clone(q))
+			if got, want := applyQueryChanges(c.list, changes), strs(fresh["ids"]); !slices.Equal(got, want) {
+				t.Fatalf("round %d, query %d: after the changes %v the client has\n%v\nand the server\n%v", round, i, changes, got, want)
+			}
+			if changes["total"] != float64(len(strs(fresh["ids"]))) {
+				t.Fatalf("round %d, query %d: total %v, and the query finds %d", round, i, changes["total"], len(strs(fresh["ids"])))
+			}
+			c.list, c.state = strs(fresh["ids"]), changes["newQueryState"].(string)
+
+			// From the new state, nothing.
+			args["sinceQueryState"] = c.state
+			if _, again := f.call("Mailbox/queryChanges", args); len(again["removed"].([]any))+len(again["added"].([]any)) != 0 {
+				t.Fatalf("round %d, query %d: changes from the current state: %v", round, i, again)
+			}
+		}
 	}
 }
 

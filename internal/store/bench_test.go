@@ -46,7 +46,9 @@ func BenchmarkAtSize(b *testing.B) {
 	}
 	header := make([]byte, 1500) // about what is kept of a message
 	uid := make(map[string]uint32)
-	for done := 0; done < messages; done += batch {
+	// addBatch brings in the messages from the done-th on, as a first sync
+	// does.
+	addBatch := func(done int) error {
 		added := make(map[string][]NewEmail)
 		for i := done; i < done+batch; i++ {
 			rand.Read(header)
@@ -65,7 +67,10 @@ func BenchmarkAtSize(b *testing.B) {
 		for folder, list := range added {
 			syncs = append(syncs, FolderSync{Name: folder, UIDValidity: 1, SyncedUID: uid[folder], Added: list})
 		}
-		if err := a.Apply(ctx, &Batch{Syncs: syncs}); err != nil {
+		return a.Apply(ctx, &Batch{Syncs: syncs})
+	}
+	for done := 0; done < messages; done += batch {
+		if err := addBatch(done); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -128,6 +133,17 @@ func BenchmarkAtSize(b *testing.B) {
 		_, _, err := a.Emails(ctx, ids[from:from+50])
 		return err
 	})
+	// The threads of a page of the inbox, as Thread/get and
+	// Email/queryChanges with threads collapsed ask.
+	page, _, err := a.Emails(ctx, ids[:50])
+	if err != nil {
+		b.Fatal(err)
+	}
+	var threads []string
+	for _, e := range page {
+		threads = append(threads, e.ThreadID)
+	}
+	run("Threads50", func(int) error { _, _, err := a.Threads(ctx, threads); return err })
 	run("Folder", func(int) error { _, _, err := a.Folder(ctx, "INBOX"); return err })
 	run("RecordFlags", func(i int) error {
 		return a.Record(ctx, &Written{Flags: []WrittenFlags{{ID: ids[i%len(ids)], Flags: Flags(i % 16)}}})
@@ -135,4 +151,6 @@ func BenchmarkAtSize(b *testing.B) {
 	run("SyncWithNothingNew", func(int) error {
 		return a.Apply(ctx, &Batch{Syncs: []FolderSync{{Name: "INBOX", UIDValidity: 1, SyncedUID: uid["INBOX"]}}})
 	})
+	// Last, since it adds to the index: a batch of a first sync.
+	run("SyncBatchOfNew", func(i int) error { return addBatch(messages + i*batch) })
 }

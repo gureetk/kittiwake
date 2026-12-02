@@ -1,6 +1,8 @@
 package jmapmail
 
 import (
+	"fmt"
+	"math/rand/v2"
 	"slices"
 	"testing"
 	"time"
@@ -68,6 +70,168 @@ func TestQueryChanges(t *testing.T) {
 				t.Errorf("changes from the current state: %v", again)
 			}
 		})
+	}
+}
+
+// A client that keeps the result of a query and follows it with
+// Email/queryChanges, applying removed and added as RFC 8620, 5.6 says,
+// has the list a fresh query gives after every change: with threads
+// collapsed, and with conditions on the keywords of a message's thread, at
+// any depth of the filter, as well as without.
+func TestQueryChangesFollowedByAClient(t *testing.T) {
+	for seed := range uint64(3) {
+		t.Run(fmt.Sprint(seed), func(t *testing.T) { followQueryChanges(t, seed) })
+	}
+}
+
+func followQueryChanges(t *testing.T, seed uint64) {
+	rng := rand.New(rand.NewPCG(seed, 1))
+	f := newFixture(t)
+	newest := []map[string]any{{"property": "receivedAt", "isAscending": false}}
+	inbox := f.mailbox("INBOX")
+	queries := []map[string]any{
+		{"sort": newest},
+		{"sort": newest, "collapseThreads": true},
+		{"sort": newest, "collapseThreads": true, "filter": map[string]any{"inMailbox": inbox}},
+		{"sort": newest, "filter": map[string]any{"inMailbox": inbox, "someInThreadHaveKeyword": "$flagged"}},
+		{"sort": newest, "filter": map[string]any{"operator": "NOT", "conditions": []any{map[string]any{"allInThreadHaveKeyword": "$seen"}}}},
+		{"sort": newest, "filter": map[string]any{"operator": "OR", "conditions": []any{
+			map[string]any{"inMailbox": f.mailbox("Sent")},
+			map[string]any{"operator": "AND", "conditions": []any{map[string]any{"inMailbox": inbox}, map[string]any{"noneInThreadHaveKeyword": "$flagged"}}},
+		}}},
+	}
+	type client struct {
+		list  []string
+		state string
+	}
+	clients := make([]client, len(queries))
+	for i, q := range queries {
+		_, out := f.call("Email/query", clone(q))
+		clients[i] = client{strs(out["ids"]), out["queryState"].(string)}
+	}
+
+	// What the server holds, by folder, and the Message-IDs a new message
+	// may reply to.
+	folders := []string{"INBOX", "Sent", "Projects/Garden"}
+	held := map[string][]uint32{
+		"INBOX": {f.uids["plain"], f.uids["alternative"], f.uids["attachment"], f.uids["related"]},
+		"Sent":  {f.uids["reply"]},
+	}
+	msgids := []string{"<plain@example.org>", "<news@example.org>", "<photos@example.org>", "<order@example.org>", "<reply@example.org>"}
+	pick := func() (string, int, bool) {
+		var where []string
+		for _, folder := range folders {
+			for range held[folder] {
+				where = append(where, folder)
+			}
+		}
+		if len(where) == 0 {
+			return "", 0, false
+		}
+		folder := where[rng.IntN(len(where))]
+		return folder, rng.IntN(len(held[folder])), true
+	}
+	day := time.Date(2026, 11, 10, 9, 0, 0, 0, time.UTC)
+
+	for round := range 30 {
+		for range 1 + rng.IntN(2) {
+			switch op := rng.IntN(8); {
+			case op < 2: // new mail, often a reply
+				n := len(msgids) + 1
+				msg := fmt.Sprintf("From: x@example.org\r\nSubject: m%d\r\nMessage-ID: <m%d@example.org>\r\n", n, n)
+				if rng.IntN(3) > 0 {
+					msg += "In-Reply-To: " + msgids[rng.IntN(len(msgids))] + "\r\n"
+				}
+				folder := folders[rng.IntN(len(folders))]
+				held[folder] = append(held[folder], f.imap.DeliverAt(folder, msg+"\r\nText.\r\n", day.Add(time.Duration(n)*time.Hour)))
+				msgids = append(msgids, fmt.Sprintf("<m%d@example.org>", n))
+			case op < 5: // read, unread, flagged or not
+				if folder, i, ok := pick(); ok {
+					var flags []imap.Flag
+					if rng.IntN(2) == 0 {
+						flags = append(flags, imap.FlagSeen)
+					}
+					if rng.IntN(2) == 0 {
+						flags = append(flags, imap.FlagFlagged)
+					}
+					f.imap.SetFlags(folder, held[folder][i], flags...)
+				}
+			case op < 7: // moved
+				if from, i, ok := pick(); ok {
+					to := folders[rng.IntN(len(folders))]
+					if to == from {
+						continue
+					}
+					uid := held[from][i]
+					held[from] = slices.Delete(held[from], i, i+1)
+					held[to] = append(held[to], f.imap.Move(from, to, uid)...)
+				}
+			default: // deleted
+				if folder, i, ok := pick(); ok {
+					f.imap.Remove(folder, held[folder][i])
+					held[folder] = slices.Delete(held[folder], i, i+1)
+				}
+			}
+		}
+		f.sweep()
+
+		for i, q := range queries {
+			c := &clients[i]
+			args := clone(q)
+			args["sinceQueryState"], args["calculateTotal"] = c.state, true
+			name, changes := f.call("Email/queryChanges", args)
+			if name != "Email/queryChanges" {
+				t.Fatalf("round %d, query %d: %s %v", round, i, name, changes)
+			}
+			_, fresh := f.call("Email/query", clone(q))
+			if got, want := applyQueryChanges(c.list, changes), strs(fresh["ids"]); !slices.Equal(got, want) {
+				t.Fatalf("round %d, query %d: after the changes %v the client has\n%v\nand the server\n%v", round, i, changes, got, want)
+			}
+			if changes["total"] != float64(len(strs(fresh["ids"]))) {
+				t.Fatalf("round %d, query %d: total %v, and the query finds %d", round, i, changes["total"], len(strs(fresh["ids"])))
+			}
+			c.list, c.state = strs(fresh["ids"]), changes["newQueryState"].(string)
+
+			// From the new state, nothing.
+			args["sinceQueryState"] = c.state
+			if _, again := f.call("Email/queryChanges", args); len(again["removed"].([]any))+len(again["added"].([]any)) != 0 {
+				t.Fatalf("round %d, query %d: changes from the current state: %v", round, i, again)
+			}
+		}
+	}
+}
+
+// Only a query that depends on the rest of a thread counts a thread's
+// other messages as changed, so that the others do not use up maxChanges
+// for nothing.
+func TestQueryChangesCountTheThreadOnlyWhereItMatters(t *testing.T) {
+	f := newFixture(t)
+	query := map[string]any{"sort": []map[string]any{{"property": "receivedAt", "isAscending": false}}}
+	_, out := f.call("Email/query", clone(query))
+	state := out["queryState"].(string)
+
+	// The reply in Sent shares its thread with the plain message.
+	f.imap.SetFlags("Sent", f.uids["reply"], imap.FlagFlagged)
+	f.sweep()
+
+	for _, tc := range []struct {
+		what  string
+		extra map[string]any
+		want  string // the error, if any
+	}{
+		{"messages", nil, ""},
+		{"threads", map[string]any{"collapseThreads": true}, "tooManyChanges"},
+		{"a thread condition", map[string]any{"filter": map[string]any{"someInThreadHaveKeyword": "$flagged"}}, "tooManyChanges"},
+	} {
+		args := clone(query)
+		for k, v := range tc.extra {
+			args[k] = v
+		}
+		args["sinceQueryState"], args["maxChanges"] = state, 2
+		name, out := f.call("Email/queryChanges", args)
+		if got := errorType(name, out); got != tc.want {
+			t.Errorf("%s: %s %v, want %q", tc.what, name, out, tc.want)
+		}
 	}
 }
 
