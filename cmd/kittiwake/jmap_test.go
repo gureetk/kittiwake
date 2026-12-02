@@ -560,3 +560,102 @@ func TestAppsDoNotReadOverTheSyncersConnection(t *testing.T) {
 		t.Fatal("the program did not stop")
 	}
 }
+
+// A message that is on its way to the mail server when the program is told
+// to stop is seen through: the program stays until it has gone and is on
+// record, where it would otherwise close the index under it and leave the
+// app to find its draft unsent.
+func TestStoppingLetsASendFinish(t *testing.T) {
+	srv := imaptest.NewServer(t)
+	srv.DeliverMessage("INBOX", "From: "+imaptest.Username+"\r\nTo: carol@example.net\r\nSubject: On its way\r\nMessage-ID: <1@example.org>\r\n\r\nHi.\r\n")
+	smtp := smtptest.New(t, smtptest.Options{Username: imaptest.Username, Password: imaptest.Password})
+	trust := srv.TLSConfig()
+	trust.RootCAs.AddCert(smtp.Certificate())
+	testOnly.tlsConfig = trust
+	t.Cleanup(func() { testOnly.tlsConfig = nil })
+	config, _ := jmapConfig(t, srv)
+	text, err := os.ReadFile(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text = bytes.Replace(text, []byte("\n  [account.jmap]\n"),
+		[]byte(fmt.Sprintf("smtp = %q\nsmtp_tls = \"starttls\"\n\n  [account.jmap]\n", smtp.Addr)), 1)
+	if err := os.WriteFile(config, text, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, errs := runCommand(t, "-config", config, "key", "generate"); code != 0 {
+		t.Fatal(errs)
+	}
+	_, password, _ := runCommand(t, "-config", config, "device", "add", "test", "phone")
+	password = strings.TrimSpace(password)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var stderr lockedBuffer
+	exit := make(chan int, 1)
+	go func() { exit <- run(ctx, []string{"-config", config}, io.Discard, &stderr) }()
+	var addr string
+	waitFor(t, &stderr, "the JMAP server to start", func(log string) bool {
+		m := regexp.MustCompile(`msg="jmap on" listen=(\S+)`).FindStringSubmatch(log)
+		if m != nil {
+			addr = m[1]
+		}
+		return m != nil
+	})
+	waitFor(t, &stderr, "the index", func(log string) bool { return strings.Contains(log, `msg="index ready"`) })
+
+	const using = `"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail","urn:ietf:params:jmap:submission"]`
+	do := func(method, path, body string) []byte {
+		req, _ := http.NewRequest(method, "http://"+addr+path, strings.NewReader(body))
+		req.SetBasicAuth(imaptest.Username, password)
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return nil // the program is stopping
+		}
+		defer res.Body.Close()
+		b, _ := io.ReadAll(res.Body)
+		return b
+	}
+	var session struct {
+		Accounts map[string]any `json:"accounts"`
+	}
+	json.Unmarshal(do("GET", "/.well-known/jmap", ""), &session)
+	var account string
+	for id := range session.Accounts {
+		account = id
+	}
+	found := do("POST", "/jmap/api", `{`+using+`,"methodCalls":[
+		["Email/query",{"accountId":"`+account+`"},"q"],["Identity/get",{"accountId":"`+account+`"},"i"]]}`)
+	ids := regexp.MustCompile(`"ids":\["([^"]+)"\].*"id":"([^"]+)"`).FindSubmatch(found)
+	if ids == nil {
+		t.Fatalf("no message or no identity: %s", found)
+	}
+
+	release := smtp.HoldData()
+	defer release()
+	go do("POST", "/jmap/api", `{`+using+`,"methodCalls":[["EmailSubmission/set",{"accountId":"`+account+`",
+		"create":{"s":{"emailId":"`+string(ids[1])+`","identityId":"`+string(ids[2])+`"}}},"s"]]}`)
+	deadline := time.Now().Add(10 * time.Second)
+	for !slices.Contains(smtp.Commands(), "DATA") {
+		if time.Now().After(deadline) {
+			t.Fatalf("the message never set off; log:\n%s", &stderr)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	cancel()
+	select {
+	case <-exit:
+		t.Fatalf("the program stopped with a message on its way; log:\n%s", &stderr)
+	case <-time.After(4 * time.Second): // requests get three seconds to end
+	}
+	release()
+	select {
+	case <-exit:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the program did not stop")
+	}
+	if log := stderr.String(); !strings.Contains(log, `msg="message sent"`) || strings.Contains(log, "could not record") {
+		t.Errorf("the message was not seen through:\n%s", log)
+	}
+}
