@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -173,8 +174,8 @@ func TestContentGoesWithItsMessage(t *testing.T) {
 }
 
 // The counts follow every change, though they are only worked out again
-// when something has changed, and what a caller does with its answer is
-// its own affair.
+// when a message or a mailbox has changed, and what a caller does with its
+// answer is its own affair.
 func TestCountsAreKeptUntilSomethingChanges(t *testing.T) {
 	st, a := open(t)
 	ctx := context.Background()
@@ -208,6 +209,16 @@ func TestCountsAreKeptUntilSomethingChanges(t *testing.T) {
 	got := counts()
 	if got[in] != (Counts{Emails: 2, Unread: 2, Threads: 2, UnreadThreads: 2}) {
 		t.Errorf("asked again: %+v", got[in])
+	}
+	// Nor after a write that leaves messages and mailboxes alone.
+	if _, err := a.AddIdentity(ctx, Identity{Name: "Someone", Email: "someone@example.org"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.AddSubmission(ctx, Submission{Identity: "i", Email: "e", Thread: "t"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := counts(); got[in] != (Counts{Emails: 2, Unread: 2, Threads: 2, UnreadThreads: 2}) {
+		t.Errorf("asked after an identity and a submission were added: %+v", got[in])
 	}
 	if _, err := st.db.Exec("ALTER TABLE emails RENAME COLUMN elsewhere TO thread"); err != nil {
 		t.Fatal(err)
@@ -284,6 +295,29 @@ func TestTheBusyStatementsUseTheirIndexes(t *testing.T) {
 		}
 		if strings.Contains(got, "SCAN changes") || strings.Contains(got, "SCAN emails") {
 			t.Errorf("%s reads a whole table:\n%s", c.what, got)
+		}
+	}
+}
+
+// A page of changes reads the log in the order of an index, the objects
+// created since by changes_by_creation and the others by
+// changes_by_position, and sorts nothing, so that it stops as soon as the
+// page is full however far behind the client is.
+func TestAPageOfChangesSortsNothing(t *testing.T) {
+	st, _ := open(t)
+	for _, c := range []struct {
+		what, query, index string
+		args               []any
+	}{
+		{"the objects created since", changesCreated, "USING INDEX changes_by_creation (account=? AND type=? AND created>?)", []any{1, TypeEmail, 10}},
+		{"the others", changesChanged, "USING INDEX changes_by_position (account=? AND type=? AND changed>? AND changed<?)", []any{1, TypeEmail, 10, 20}},
+	} {
+		got := plan(t, st, c.query, c.args...)
+		if !strings.Contains(got, c.index) {
+			t.Errorf("%s are not read %s:\n%s", c.what, c.index, got)
+		}
+		if strings.Contains(got, "TEMP B-TREE") || strings.Contains(got, "SCAN") {
+			t.Errorf("%s are read whole or sorted:\n%s", c.what, got)
 		}
 	}
 }
@@ -460,4 +494,127 @@ func TestWritersWaitForEachOther(t *testing.T) {
 	if got := count(t, st, "SELECT count(*) FROM email_content WHERE summary IS NOT NULL"); got != writers*rounds {
 		t.Errorf("%d summaries, want %d", got, writers*rounds)
 	}
+}
+
+// Callers that ask for the counts while they are being worked out wait for
+// them and count nothing themselves. Each is told when it waits, which is
+// when its context is asked whether it is done.
+func TestCallersTogetherCountOnce(t *testing.T) {
+	st, _ := open(t)
+	const callers = 5
+	var (
+		mu     sync.Mutex
+		worked int
+	)
+	arrived := make(chan struct{}, 2*callers)
+	release := make(chan struct{})
+	work := func() (map[string]Counts, error) {
+		mu.Lock()
+		worked++
+		first := worked == 1
+		mu.Unlock()
+		arrived <- struct{}{}
+		if first {
+			<-release
+		}
+		return map[string]Counts{"m1": {Emails: 1}}, nil
+	}
+	results := make(chan map[string]Counts, callers)
+	errs := make(chan error, callers)
+	for range callers {
+		go func() {
+			ctx := waitWatch{Context: context.Background(), waiting: arrived}
+			counts, err := st.shareCounts(ctx, 1, 7, work)
+			results <- counts
+			errs <- err
+		}()
+	}
+	// Every caller either works or waits before the first one finishes.
+	for range callers {
+		<-arrived
+	}
+	close(release)
+	for range callers {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+		if got := <-results; got["m1"].Emails != 1 {
+			t.Errorf("a caller was told %v", got)
+		}
+	}
+	if worked != 1 {
+		t.Errorf("the counts were worked out %d times", worked)
+	}
+	// And a caller that comes later is given them as kept.
+	if _, err := st.shareCounts(context.Background(), 1, 7, work); err != nil || worked != 1 {
+		t.Errorf("worked out %d times after a later call (%v)", worked, err)
+	}
+	// A caller that read the index before the counts kept works its own
+	// out and leaves those kept as they are.
+	older := func() (map[string]Counts, error) { return map[string]Counts{"m1": {Emails: 9}}, nil }
+	if got, err := st.shareCounts(context.Background(), 1, 6, older); err != nil || got["m1"].Emails != 9 {
+		t.Errorf("a caller from before was told %v (%v)", got, err)
+	}
+	if got, err := st.shareCounts(context.Background(), 1, 7, work); err != nil || got["m1"].Emails != 1 || worked != 1 {
+		t.Errorf("after a caller from before: %v, worked out %d times (%v)", got, worked, err)
+	}
+}
+
+// Counts that could not be worked out are not kept, and the next caller
+// tries again instead of waiting for them.
+func TestCountsThatFailedAreTriedAgain(t *testing.T) {
+	st, _ := open(t)
+	failed := errors.New("no counts")
+	if _, err := st.shareCounts(context.Background(), 1, 3, func() (map[string]Counts, error) { return nil, failed }); err != failed {
+		t.Fatalf("got %v, want the failure", err)
+	}
+	// A caller that waited would give up at once.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	got, err := st.shareCounts(ctx, 1, 3, func() (map[string]Counts, error) { return map[string]Counts{"m1": {Emails: 2}}, nil })
+	if err != nil || got["m1"].Emails != 2 {
+		t.Errorf("trying again: %v, %v", got, err)
+	}
+
+	// Nor does a caller that waited for them.
+	arrived := make(chan struct{}, 4)
+	release := make(chan struct{})
+	first, waited := make(chan error), make(chan error)
+	go func() {
+		_, err := st.shareCounts(context.Background(), 1, 4, func() (map[string]Counts, error) {
+			arrived <- struct{}{}
+			<-release
+			return nil, failed
+		})
+		first <- err
+	}()
+	<-arrived
+	go func() {
+		ctx := waitWatch{Context: context.Background(), waiting: arrived}
+		got, err := st.shareCounts(ctx, 1, 4, func() (map[string]Counts, error) { return map[string]Counts{"m1": {Emails: 4}}, nil })
+		if err == nil && got["m1"].Emails != 4 {
+			err = fmt.Errorf("told %v", got)
+		}
+		waited <- err
+	}()
+	<-arrived // the second caller waits
+	close(release)
+	if err := <-first; err != failed {
+		t.Errorf("the first caller: %v, want the failure", err)
+	}
+	if err := <-waited; err != nil {
+		t.Errorf("the caller that waited: %v", err)
+	}
+}
+
+// waitWatch is a context that reports each time it is asked whether it is
+// done.
+type waitWatch struct {
+	context.Context
+	waiting chan<- struct{}
+}
+
+func (w waitWatch) Done() <-chan struct{} {
+	w.waiting <- struct{}{}
+	return w.Context.Done()
 }

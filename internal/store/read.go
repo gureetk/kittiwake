@@ -169,29 +169,91 @@ FROM (SELECT mailbox, thread, count(*) AS emails, sum(flags & ?2 = 0) AS unread
       FROM emails WHERE account = ?1 GROUP BY mailbox, thread)
 GROUP BY mailbox`
 
-// counted is the counts of an account's mailboxes as they were at one
-// position in its change log.
+// countsAt is where the change log stands for what the counts depend on:
+// the latest change to a message or to a mailbox. Every write that adds,
+// removes, moves or flags a message records a change to it at a new
+// position, and the latest change of a type is never forgotten, so the
+// counts are the same wherever this is the same. Writes to identities,
+// submissions and the like move the log on and leave this where it is.
+const countsAt = `SELECT max((SELECT coalesce(max(changed), 0) FROM changes WHERE account = ?1 AND type = ?2),
+            (SELECT coalesce(max(changed), 0) FROM changes WHERE account = ?1 AND type = ?3))`
+
+// counted is the counts of an account's mailboxes as they are at one
+// position in its change log (see countsAt). While they are being worked
+// out, counts is nil and ready is open.
 type counted struct {
-	seq    int64
+	at     int64
 	counts map[string]Counts
+	ready  chan struct{}
 }
 
 // countsIn returns the counts as tx sees them. They are worked out once
-// for each position the change log reaches, since several clients ask after
-// every change and every one of them is given the same answer: nothing that
-// counts changes without the log moving on.
+// for each position countsAt reaches, since several clients ask after
+// every change and every one of them is given the same answer.
 func (a *Account) countsIn(ctx context.Context, tx *sql.Tx) (map[string]Counts, error) {
-	var seq int64
-	if err := tx.QueryRowContext(ctx, "SELECT seq FROM accounts WHERE account = ?", a.key).Scan(&seq); err != nil {
+	var at int64
+	if err := tx.QueryRowContext(ctx, countsAt, a.key, TypeEmail, TypeMailbox).Scan(&at); err != nil {
 		return nil, err
 	}
-	a.st.mu.Lock()
-	kept, ok := a.st.counts[a.key]
-	a.st.mu.Unlock()
-	if ok && kept.seq == seq {
-		return maps.Clone(kept.counts), nil
+	counts, err := a.st.shareCounts(ctx, a.key, at, func() (map[string]Counts, error) {
+		return a.countAll(ctx, tx)
+	})
+	if err != nil {
+		return nil, err
 	}
+	return maps.Clone(counts), nil
+}
 
+// shareCounts returns the counts of an account at position at: those kept,
+// if they are for that position, or else those another caller is working
+// out for it, once it has, or else what work returns. Callers that come
+// together after a change then count once between them. A caller whose
+// transaction began before the latest change works its own out and keeps
+// nothing. What it returns is shared; the caller must not change it.
+func (s *Store) shareCounts(ctx context.Context, account, at int64, work func() (map[string]Counts, error)) (map[string]Counts, error) {
+	s.mu.Lock()
+	kept := s.counts[account]
+	if kept != nil && kept.at == at {
+		if kept.counts == nil {
+			s.mu.Unlock()
+			select {
+			case <-kept.ready:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			s.mu.Lock()
+		}
+		if kept.counts != nil {
+			s.mu.Unlock()
+			return kept.counts, nil
+		}
+		// They could not be worked out, so this caller tries.
+		kept = s.counts[account]
+	}
+	if kept != nil && kept.at > at {
+		s.mu.Unlock()
+		return work()
+	}
+	mine := &counted{at: at, ready: make(chan struct{})}
+	s.counts[account] = mine
+	s.mu.Unlock()
+
+	counts, err := work()
+	s.mu.Lock()
+	if s.counts[account] == mine {
+		if err != nil {
+			delete(s.counts, account)
+		} else {
+			mine.counts = counts
+		}
+	}
+	s.mu.Unlock()
+	close(mine.ready)
+	return counts, err
+}
+
+// countAll works out the counts as tx sees them.
+func (a *Account) countAll(ctx context.Context, tx *sql.Tx) (map[string]Counts, error) {
 	rows, err := tx.QueryContext(ctx, countsQuery, a.key, int(FlagSeen|FlagDraft))
 	if err != nil {
 		return nil, err
@@ -211,13 +273,7 @@ func (a *Account) countsIn(ctx context.Context, tx *sql.Tx) (map[string]Counts, 
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-
-	a.st.mu.Lock()
-	if kept, ok := a.st.counts[a.key]; !ok || kept.seq < seq {
-		a.st.counts[a.key] = counted{seq: seq, counts: counts}
-	}
-	a.st.mu.Unlock()
-	return maps.Clone(counts), nil
+	return counts, nil
 }
 
 // Email is a message as the index knows it.

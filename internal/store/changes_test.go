@@ -2,9 +2,12 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"maps"
 	"math/rand/v2"
+	"reflect"
 	"slices"
 	"testing"
 )
@@ -172,4 +175,165 @@ func followChanges(t *testing.T, seed uint64) {
 			}
 		}
 	}
+}
+
+// Reading the log in two halves gives what sorting the whole of it gave,
+// to the id and the order: the same lists, the same new state and the
+// same word on whether there is more, from every state and for every size
+// of page, over logs that create, update and destroy objects of two types
+// and forget the oldest destroyed ones.
+func TestChangesReadInHalvesAsWhenSorted(t *testing.T) {
+	for seed := range uint64(16) {
+		t.Run(fmt.Sprint(seed), func(t *testing.T) { compareChanges(t, seed) })
+	}
+}
+
+func compareChanges(t *testing.T, seed uint64) {
+	rng := rand.New(rand.NewPCG(seed, 2))
+	st, a := open(t)
+	st.tombstones = 1 + rng.IntN(6)
+	ctx := context.Background()
+	types := []Type{TypeEmail, TypeIdentity}
+	live := map[Type][]string{}
+	made := 0
+
+	write := func() {
+		t.Helper()
+		err := st.write(ctx, func(tx *sql.Tx) error {
+			w, err := a.begin(ctx, tx)
+			if err != nil {
+				return err
+			}
+			for range 1 + rng.IntN(6) {
+				typ := types[rng.IntN(len(types))]
+				ids := live[typ]
+				switch n := rng.IntN(10); {
+				case n < 4 || len(ids) == 0:
+					made++
+					id := fmt.Sprintf("x%d", made)
+					live[typ] = append(ids, id)
+					err = w.record(typ, id, created)
+				case n < 7:
+					err = w.record(typ, ids[rng.IntN(len(ids))], updated)
+				default:
+					i := rng.IntN(len(ids))
+					err = w.record(typ, ids[i], destroyed)
+					live[typ] = slices.Delete(ids, i, i+1)
+				}
+				if err != nil {
+					return err
+				}
+			}
+			return w.finish()
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	compare := func() {
+		t.Helper()
+		var seq int64
+		if err := st.db.QueryRow("SELECT seq FROM accounts WHERE account = ?", a.key).Scan(&seq); err != nil {
+			t.Fatal(err)
+		}
+		for _, typ := range types {
+			for from := int64(0); from <= seq+1; from++ {
+				since := st.state(from)
+				for _, max := range []int{1, 2, 4, 0} {
+					got, gotErr := a.Changes(ctx, typ, since, max)
+					want, wantErr := changesBySorting(ctx, a, typ, since, max)
+					if gotErr != nil || wantErr != nil {
+						if !errors.Is(gotErr, wantErr) && gotErr != wantErr {
+							t.Fatalf("type %d from %d, max %d: error %v, want %v", typ, from, max, gotErr, wantErr)
+						}
+						continue
+					}
+					if !reflect.DeepEqual(got, want) {
+						t.Fatalf("type %d from %d, max %d:\n got %+v\nwant %+v", typ, from, max, got, want)
+					}
+				}
+			}
+		}
+	}
+	for round := range 24 {
+		write()
+		if round%12 == 11 {
+			compare()
+		}
+	}
+}
+
+// changesBySorting is Changes as it was written first, sorting every change
+// since the state by where it is heard of. It is kept as the reference the
+// faster reading is held to.
+func changesBySorting(ctx context.Context, a *Account, t Type, since string, max int) (*Changes, error) {
+	from, ok := a.st.position(since)
+	if !ok {
+		return nil, ErrCannotCalculate
+	}
+	if max <= 0 {
+		max = defaultMaxChanges
+	}
+	out := &Changes{OldState: since, Created: []string{}, Updated: []string{}, Destroyed: []string{}}
+	err := a.st.read(ctx, func(tx *sql.Tx) error {
+		var seq, horizon int64
+		if err := tx.QueryRowContext(ctx, "SELECT seq FROM accounts WHERE account = ?", a.key).Scan(&seq); err != nil {
+			return err
+		}
+		err := tx.QueryRowContext(ctx, "SELECT position FROM horizons WHERE account = ? AND type = ?", a.key, t).Scan(&horizon)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if from < horizon || from > seq {
+			return ErrCannotCalculate
+		}
+		rows, err := tx.QueryContext(ctx,
+			`SELECT id, created, changed, destroyed, CASE WHEN created > ?1 THEN created ELSE changed END AS heard
+			 FROM changes WHERE account = ?2 AND type = ?3 AND changed > ?1 ORDER BY heard`,
+			from, a.key, t)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		reached, latest, count := from, from, 0
+		for rows.Next() {
+			var (
+				id                      string
+				created, changed, heard int64
+				destroyed               bool
+			)
+			if err := rows.Scan(&id, &created, &changed, &destroyed, &heard); err != nil {
+				return err
+			}
+			if count == max {
+				out.HasMore = true
+				break
+			}
+			reached, latest = heard, max64(latest, changed)
+			switch {
+			case created > from && destroyed:
+				continue
+			case created > from:
+				out.Created = append(out.Created, id)
+			case destroyed:
+				out.Destroyed = append(out.Destroyed, id)
+			default:
+				out.Updated = append(out.Updated, id)
+			}
+			count++
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if out.HasMore {
+			out.NewState = a.st.state(reached)
+		} else {
+			out.NewState = a.st.state(latest)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }

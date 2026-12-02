@@ -57,7 +57,7 @@ type Store struct {
 	// of its mailboxes as last worked out (see countsIn).
 	mu      sync.Mutex
 	waiting map[int64]chan struct{}
-	counts  map[int64]counted
+	counts  map[int64]*counted
 
 	// writes counts, for each account, the client changes Record has
 	// written (see Account.Writes). It is kept under mu.
@@ -74,8 +74,13 @@ var ErrTooNew = errors.New("the index was made by a newer version of Kittiwake")
 // bringing its schema up to date.
 func Open(path string, key Key) (*Store, error) {
 	// SQLite makes a new file readable by everyone, short of a umask that
-	// says otherwise. The index is made here first so that it is not.
+	// says otherwise. The index is made here first so that it is not, and
+	// one that is there already, copied back from a backup for instance,
+	// is made private.
 	if err := makePrivate(path); err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
 		return nil, err
 	}
 	// The same goes for the two files SQLite keeps beside it: the log of
@@ -115,7 +120,7 @@ func Open(path string, key Key) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{db: db, seal: newSealer(key), tombstones: defaultTombstones, uploadLimit: MaxUploads, waiting: make(map[int64]chan struct{}), counts: make(map[int64]counted), writes: make(map[int64]uint64)}
+	s := &Store{db: db, seal: newSealer(key), tombstones: defaultTombstones, uploadLimit: MaxUploads, waiting: make(map[int64]chan struct{}), counts: make(map[int64]*counted), writes: make(map[int64]uint64)}
 	if err := s.holdOpen(beside); err != nil {
 		db.Close()
 		return nil, err
@@ -178,7 +183,7 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
-// prepare brings the schema up to date and checks the key.
+// prepare checks the key and brings the schema up to date.
 func (s *Store) prepare() error {
 	ctx := context.Background()
 	var version int
@@ -187,6 +192,13 @@ func (s *Store) prepare() error {
 	}
 	if version > len(migrations) {
 		return ErrTooNew
+	}
+	// The key is checked before anything is changed, so that the index of
+	// an older Kittiwake opened with the wrong key is left as it was.
+	if version > 0 {
+		if err := s.checkKey(ctx); err != nil {
+			return err
+		}
 	}
 	existing := version > 0 && version < len(migrations)
 	for ; version < len(migrations); version++ {
@@ -217,15 +229,20 @@ func (s *Store) prepare() error {
 		s.db.ExecContext(ctx, "VACUUM")
 	}
 
+	if err := s.db.QueryRowContext(ctx, "SELECT value FROM meta WHERE name = 'generation'").Scan(&s.generation); err != nil {
+		return fmt.Errorf("reading the index: %w", err)
+	}
+	return nil
+}
+
+// checkKey returns ErrWrongKey if the index was made with another key.
+func (s *Store) checkKey(ctx context.Context) error {
 	var check []byte
 	if err := s.db.QueryRowContext(ctx, "SELECT value FROM meta WHERE name = 'key_check'").Scan(&check); err != nil {
 		return fmt.Errorf("reading the index: %w", err)
 	}
 	if subtle.ConstantTimeCompare(check, s.seal.keyCheck()) != 1 {
 		return ErrWrongKey
-	}
-	if err := s.db.QueryRowContext(ctx, "SELECT value FROM meta WHERE name = 'generation'").Scan(&s.generation); err != nil {
-		return fmt.Errorf("reading the index: %w", err)
 	}
 	return nil
 }

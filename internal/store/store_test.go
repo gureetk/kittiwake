@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -345,5 +346,47 @@ func TestFailedApplyChangesNothing(t *testing.T) {
 	}
 	if n != 0 {
 		t.Fatalf("%d mailboxes after a failed write", n)
+	}
+}
+
+// An index made by an older Kittiwake and opened with the wrong key is
+// refused before it is brought up to date, and left as it was.
+func TestOpenWithTheWrongKeyChangesNothing(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "index.db")
+	key := NewKey()
+	saved := migrations
+	t.Cleanup(func() { migrations = saved })
+
+	migrations = saved[:1]
+	st, err := Open(path, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	migrations = append(append([]string{}, saved[:1]...), "CREATE TABLE later (x INTEGER);")
+	if _, err := Open(path, NewKey()); !errors.Is(err, ErrWrongKey) {
+		t.Fatalf("opening with another key: %v, want ErrWrongKey", err)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Error("the index changed")
+	}
+
+	// With the right key it is brought up to date as usual.
+	st, err = Open(path, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.db.Exec("INSERT INTO later (x) VALUES (1)"); err != nil {
+		t.Fatalf("the new table is missing: %v", err)
 	}
 }

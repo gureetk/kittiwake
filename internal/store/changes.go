@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"maps"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -121,48 +122,94 @@ func (a *Account) Changes(ctx context.Context, t Type, since string, max int) (*
 			return ErrCannotCalculate
 		}
 
-		rows, err := tx.QueryContext(ctx,
-			`SELECT id, created, changed, destroyed, CASE WHEN created > ?1 THEN created ELSE changed END AS heard
-			 FROM changes WHERE account = ?2 AND type = ?3 AND changed > ?1 ORDER BY heard`,
-			from, a.key, t)
+		// Each object is heard of at its creation or at its latest change,
+		// and every position belongs to one change to one object, so no
+		// two objects are heard of at the same position. The objects are
+		// read in two halves, each in the order of an index, and taken in
+		// turn by where they are heard of: the objects created since, by
+		// creation, and the others, by their latest change. Sorting the
+		// two together instead would read every change since, for each
+		// page, however small.
+		//
+		// The created ones are read first, up to the one that makes one
+		// more to list than the page holds. The page ends before it, so
+		// none of the others after it are needed.
+		var made []logEntry
+		upto := int64(math.MaxInt64)
+		rows, err := tx.QueryContext(ctx, changesCreated, a.key, t, from)
 		if err != nil {
 			return err
 		}
-		defer rows.Close()
+		listed := 0
+		for rows.Next() {
+			var e logEntry
+			if err := rows.Scan(&e.id, &e.created, &e.changed, &e.destroyed); err != nil {
+				rows.Close()
+				return err
+			}
+			made = append(made, e)
+			if !e.destroyed {
+				if listed++; listed > max {
+					upto = e.created
+					break
+				}
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
 
 		reached := from // the position the answer covers up to
 		latest := from  // the latest change among all those listed
 		count := 0
-		for rows.Next() {
-			var (
-				id                      string
-				created, changed, heard int64
-				destroyed               bool
-			)
-			if err := rows.Scan(&id, &created, &changed, &destroyed, &heard); err != nil {
-				return err
-			}
+		// take adds one object, heard of at the position heard, to the
+		// answer, and reports whether the answer is full.
+		take := func(e logEntry, heard int64) bool {
 			// Each change has a position of its own, so the answer can stop
 			// after any one of them.
 			if count == max {
 				out.HasMore = true
-				break
+				return true
 			}
-			reached, latest = heard, max64(latest, changed)
+			reached, latest = heard, max64(latest, e.changed)
 			switch {
-			case created > from && destroyed:
-				continue // came and went in between: the client never saw it
-			case created > from:
-				out.Created = append(out.Created, id)
-			case destroyed:
-				out.Destroyed = append(out.Destroyed, id)
+			case e.created > from && e.destroyed:
+				return false // came and went in between: the client never saw it
+			case e.created > from:
+				out.Created = append(out.Created, e.id)
+			case e.destroyed:
+				out.Destroyed = append(out.Destroyed, e.id)
 			default:
-				out.Updated = append(out.Updated, id)
+				out.Updated = append(out.Updated, e.id)
 			}
 			count++
+			return false
+		}
+
+		rows, err = tx.QueryContext(ctx, changesChanged, a.key, t, from, upto)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		next, full := 0, false
+		for !full && rows.Next() {
+			e := logEntry{}
+			if err := rows.Scan(&e.id, &e.created, &e.changed, &e.destroyed); err != nil {
+				return err
+			}
+			for ; !full && next < len(made) && made[next].created < e.changed; next++ {
+				full = take(made[next], made[next].created)
+			}
+			if !full {
+				full = take(e, e.changed)
+			}
 		}
 		if err := rows.Err(); err != nil {
 			return err
+		}
+		for ; !full && next < len(made); next++ {
+			full = take(made[next], made[next].created)
 		}
 		if out.HasMore {
 			out.NewState = a.st.state(reached)
@@ -176,6 +223,23 @@ func (a *Account) Changes(ctx context.Context, t Type, since string, max int) (*
 		return nil, err
 	}
 	return out, nil
+}
+
+// The two halves of Changes. changesCreated lists the objects of type ?2
+// created after position ?3, by creation, and changesChanged the others
+// that changed after it, up to position ?4, by their latest change.
+const (
+	changesCreated = `SELECT id, created, changed, destroyed FROM changes
+WHERE account = ?1 AND type = ?2 AND created > ?3 ORDER BY created`
+	changesChanged = `SELECT id, created, changed, destroyed FROM changes
+WHERE account = ?1 AND type = ?2 AND changed > ?3 AND changed <= ?4 AND created <= ?3 ORDER BY changed`
+)
+
+// logEntry is an object's row in the change log.
+type logEntry struct {
+	id               string
+	created, changed int64
+	destroyed        bool
 }
 
 func max64(a, b int64) int64 {
@@ -317,9 +381,16 @@ func (t *txn) finish() error {
 // The two statements of prune. Both name "destroyed = 1" outright, which
 // is what lets them use the index over destroyed objects instead of reading
 // the whole log.
+//
+// The object created last is kept even when destroyed, since the delivery
+// state is where the latest message was created (see States), and would
+// otherwise go back to an older message, as if one had arrived. It is
+// behind the horizon, so no answer lists it, and it goes in a later
+// pruning, once another object has been created.
 const (
 	pruneFind   = "SELECT changed FROM changes WHERE account = ? AND type = ? AND destroyed = 1 ORDER BY changed DESC LIMIT 1 OFFSET ?"
-	pruneForget = "DELETE FROM changes WHERE account = ? AND type = ? AND destroyed = 1 AND changed <= ?"
+	pruneForget = `DELETE FROM changes WHERE account = ?1 AND type = ?2 AND destroyed = 1 AND changed <= ?3
+AND created < (SELECT max(created) FROM changes WHERE account = ?1 AND type = ?2)`
 )
 
 // prune forgets destroyed objects of type typ beyond the number the store
