@@ -58,6 +58,10 @@ type Store struct {
 	mu      sync.Mutex
 	waiting map[int64]chan struct{}
 	counts  map[int64]counted
+
+	// writes counts, for each account, the client changes Record has
+	// written (see Account.Writes). It is kept under mu.
+	writes map[int64]uint64
 }
 
 // ErrWrongKey is returned by Open when the index was made with another key.
@@ -111,7 +115,7 @@ func Open(path string, key Key) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{db: db, seal: newSealer(key), tombstones: defaultTombstones, uploadLimit: MaxUploads, waiting: make(map[int64]chan struct{}), counts: make(map[int64]counted)}
+	s := &Store{db: db, seal: newSealer(key), tombstones: defaultTombstones, uploadLimit: MaxUploads, waiting: make(map[int64]chan struct{}), counts: make(map[int64]counted), writes: make(map[int64]uint64)}
 	if err := s.holdOpen(beside); err != nil {
 		db.Close()
 		return nil, err

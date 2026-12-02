@@ -239,6 +239,7 @@ func newFixtureWith(t *testing.T, opts fixtureOptions) *fixture {
 	if opts.writable {
 		src.Writer = imapread.NewWriter(reader)
 		src.SyncFolders = f.sync.SyncFolders
+		src.ChangeFolders = f.sync.ChangeFolders
 		src.Changed = func(folder string) {
 			f.changedMu.Lock()
 			f.changed = append(f.changed, folder)

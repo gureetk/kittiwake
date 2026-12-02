@@ -216,3 +216,28 @@ func TestEmailImportLost(t *testing.T) {
 		t.Errorf("the inbox holds %d messages; the one added should be among them", n)
 	}
 }
+
+// The UID the server gave a message it took counts only under the
+// UIDVALIDITY it gave with it: a folder renumbered meanwhile has another
+// message under that UID.
+func TestEmailImportIntoAFolderRenumberedMeanwhile(t *testing.T) {
+	f := newWritableFixture(t, imap.CapUIDPlus)
+	garden := f.mailbox("Projects/Garden")
+	sync := f.src.SyncFolders
+	f.src.SyncFolders = func(ctx context.Context, folders ...string) error {
+		f.imap.ReplaceFolder("Projects/Garden")
+		f.imap.DeliverMessage("Projects/Garden", "From: someone@example.org\r\nSubject: Another\r\nMessage-ID: <another@example.org>\r\n\r\nhi\r\n")
+		f.imap.DeliverMessage("Projects/Garden", draftMsg)
+		return sync(ctx, folders...)
+	}
+	_, out := f.call("Email/import", map[string]any{"emails": map[string]any{"k1": map[string]any{
+		"blobId": f.blob(draftMsg), "mailboxIds": map[string]bool{garden: true}}}})
+	all, _ := out["created"].(map[string]any)
+	created, _ := all["k1"].(map[string]any)
+	if created == nil {
+		t.Fatalf("Email/import: %v", out)
+	}
+	if got := f.get(created["id"].(string), map[string]any{"properties": []string{"subject"}}); got["subject"] != "A draft" {
+		t.Errorf("the id given for the imported message is that of %v", got)
+	}
+}

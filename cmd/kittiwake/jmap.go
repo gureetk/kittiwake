@@ -120,7 +120,8 @@ func newJMAP(cfg *config.Config, sender *push.Sender, logger *slog.Logger) (*jma
 		}
 		source := &jmapmail.Source{
 			Index: idx, Reader: reader, Writer: imapread.NewWriter(reader),
-			Stale: syncer.Trigger, Changed: syncer.TriggerFolder, SyncFolders: syncer.SyncFolders,
+			Stale: syncer.Trigger, Changed: syncer.TriggerFolder,
+			SyncFolders: syncer.SyncFolders, ChangeFolders: syncer.ChangeFolders,
 			Addresses: acct.JMAP.Addresses, Sender: mailer, Logger: logger.With("account", acct.Name),
 			Quotas: reader.Quotas,
 		}

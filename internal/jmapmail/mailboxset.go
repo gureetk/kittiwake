@@ -21,14 +21,7 @@ import (
 // on the server: making one is CREATE, renaming or moving it is RENAME,
 // and destroying it DELETE. Folders keep their ids through a rename.
 func mailboxSet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (any, error) {
-	var args struct {
-		AccountID             string                                `json:"accountId"`
-		IfInState             *string                               `json:"ifInState"`
-		Create                map[string]json.RawMessage            `json:"create"`
-		Update                map[string]map[string]json.RawMessage `json:"update"`
-		Destroy               []string                              `json:"destroy"`
-		OnDestroyRemoveEmails bool                                  `json:"onDestroyRemoveEmails"`
-	}
+	var args mailboxSetArgs
 	if err := c.Decode(&args); err != nil {
 		return nil, err
 	}
@@ -42,9 +35,35 @@ func mailboxSet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (any, err
 	if len(args.Create)+len(args.Update)+len(args.Destroy) > limits.MaxObjectsInSet {
 		return nil, &jmap.MethodError{Type: "requestTooLarge"}
 	}
-	if src.SyncFolders == nil {
-		return nil, errors.New("the account cannot sync folders on request")
+	if src.ChangeFolders == nil {
+		return nil, errors.New("the account cannot change folders")
 	}
+	// The changes take turns with the syncs of the index, which would
+	// otherwise write a list of folders read before them.
+	var out any
+	err = src.ChangeFolders(ctx, func(sync func(context.Context, ...string) error) error {
+		var err error
+		out, err = setMailboxes(ctx, c, src, sync, &args)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+type mailboxSetArgs struct {
+	AccountID             string                                `json:"accountId"`
+	IfInState             *string                               `json:"ifInState"`
+	Create                map[string]json.RawMessage            `json:"create"`
+	Update                map[string]map[string]json.RawMessage `json:"update"`
+	Destroy               []string                              `json:"destroy"`
+	OnDestroyRemoveEmails bool                                  `json:"onDestroyRemoveEmails"`
+}
+
+// setMailboxes makes the changes of a Mailbox/set, with sync to bring
+// folders up to date in the index.
+func setMailboxes(ctx context.Context, c *jmap.Call, src *Source, sync func(context.Context, ...string) error, args *mailboxSetArgs) (any, error) {
 	oldState, err := src.Index.State(ctx, store.TypeMailbox)
 	if err != nil {
 		return nil, err
@@ -52,7 +71,7 @@ func mailboxSet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (any, err
 	if args.IfInState != nil && *args.IfInState != oldState {
 		return nil, &jmap.MethodError{Type: "stateMismatch"}
 	}
-	m := &mailboxes{ctx: ctx, src: src}
+	m := &mailboxes{ctx: ctx, src: src, sync: sync}
 	if err := m.load(); err != nil {
 		return nil, err
 	}
@@ -122,7 +141,7 @@ func mailboxSet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (any, err
 	}
 	if len(destroyed) > 0 {
 		// The index lets the folders go, with their messages.
-		if err := src.SyncFolders(ctx); err != nil {
+		if err := sync(ctx); err != nil {
 			return nil, fromServer(err)
 		}
 	}
@@ -152,6 +171,7 @@ var errParentLater = &setError{Type: "parentLater"}
 type mailboxes struct {
 	ctx   context.Context
 	src   *Source
+	sync  func(context.Context, ...string) error
 	list  []store.Mailbox
 	delim string
 }
@@ -292,7 +312,7 @@ func (m *mailboxes) create(c *jmap.Call, raw json.RawMessage) (map[string]any, *
 			subscribe = false
 		}
 	}
-	if err := m.src.SyncFolders(m.ctx, full); err != nil {
+	if err := m.sync(m.ctx, full); err != nil {
 		return nil, nil, err
 	}
 	if err := m.load(); err != nil {
