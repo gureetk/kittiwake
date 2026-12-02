@@ -46,6 +46,7 @@ func openIndex(cfg *config.Config) (*store.Store, error) {
 type jmapService struct {
 	index    *store.Store
 	readers  []*imapread.Reader
+	sources  []*jmapmail.Source
 	syncers  map[string]*mailsync.Syncer // by account name
 	pusher   *jmappush.Pusher
 	listener net.Listener
@@ -117,15 +118,16 @@ func newJMAP(cfg *config.Config, sender *push.Sender, logger *slog.Logger) (*jma
 			}
 			mailer = s
 		}
+		source := &jmapmail.Source{
+			Index: idx, Reader: reader, Writer: imapread.NewWriter(reader),
+			Stale: syncer.Trigger, Changed: syncer.TriggerFolder, SyncFolders: syncer.SyncFolders,
+			Addresses: acct.JMAP.Addresses, Sender: mailer, Logger: logger.With("account", acct.Name),
+			Quotas: reader.Quotas,
+		}
+		svc.sources = append(svc.sources, source)
 		accounts = append(accounts, &jmap.Account{
 			Name: acct.Name, Username: acct.Username, Index: idx,
-			Capabilities: jmapmail.AccountCapabilities(jmap.DefaultLimits),
-			Data: &jmapmail.Source{
-				Index: idx, Reader: reader, Writer: imapread.NewWriter(reader),
-				Stale: syncer.Trigger, Changed: syncer.TriggerFolder, SyncFolders: syncer.SyncFolders,
-				Addresses: acct.JMAP.Addresses, Sender: mailer, Logger: logger.With("account", acct.Name),
-				Quotas: reader.Quotas,
-			},
+			Capabilities: jmapmail.AccountCapabilities(jmap.DefaultLimits), Data: source,
 		})
 	}
 
@@ -188,6 +190,12 @@ func (svc *jmapService) run(ctx context.Context, logger *slog.Logger) {
 	defer cancel()
 	if err := svc.http.Shutdown(shutdown); err != nil {
 		svc.http.Close()
+	}
+	// A request that was cut off there may be sending a message, which
+	// goes on without its client. The index and the connections to the
+	// mail server stay until it has done; a send has its own time limits.
+	for _, src := range svc.sources {
+		src.Finish()
 	}
 	for range svc.syncers {
 		<-done

@@ -12,6 +12,7 @@ import (
 	"errors"
 	"log/slog"
 	"slices"
+	"sync"
 
 	"github.com/gureetk/kittiwake/internal/imapread"
 	"github.com/gureetk/kittiwake/internal/jmap"
@@ -62,6 +63,23 @@ type Source struct {
 	// Quotas reads the mail server's quotas. It may be nil, and then the
 	// account has none.
 	Quotas func(ctx context.Context) ([]imapread.Quota, error)
+
+	// sending is held by the EmailSubmission/set at work, of which there
+	// is one at a time; finished has later ones refused.
+	sending  sync.Mutex
+	finished bool
+}
+
+// Finish waits for an EmailSubmission/set that is at work to end, and has
+// every later one refused. It is for stopping: a message that is being
+// sent when the program is told to stop has gone, or soon will have, and
+// if the index closed before that was on record and the message filed as
+// the client asked, the client would find its draft where it left it and
+// send it again.
+func (s *Source) Finish() {
+	s.sending.Lock()
+	s.finished = true
+	s.sending.Unlock()
 }
 
 // Sender hands messages to the mail provider for sending;

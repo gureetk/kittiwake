@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gureetk/kittiwake/internal/imaptest"
 	"github.com/gureetk/kittiwake/internal/smtpsend"
@@ -287,6 +288,90 @@ func TestSendingOutlivesTheClient(t *testing.T) {
 	}
 }
 
+// The program can be told to stop while a message is on its way. Stopping
+// waits for it: the submission is on record and the draft filed before
+// the index closes, and nothing more is sent after that.
+func TestStoppingWaitsForAMessageBeingSent(t *testing.T) {
+	f := newSendingFixture(t)
+	drafts, sent := f.drafts(), f.mailbox("Sent")
+	email := f.create(draft(drafts, "user@example.org", "friend@example.net"))["id"].(string)
+	second := f.create(draft(drafts, "user@example.org", "friend@example.net"))["id"].(string)
+	identity := f.identity("user@example.org")
+	release := f.smtp.HoldData()
+	defer release()
+
+	answered := make(chan struct{})
+	go func() {
+		defer close(answered)
+		f.request([]any{f.sendAndFile(email, drafts, sent)})
+	}()
+	waitFor(t, "the message to be on its way", func() bool { return slices.Contains(f.smtp.Commands(), "DATA") })
+
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		f.src.Finish()
+	}()
+	select {
+	case <-finished:
+		t.Fatal("stopping did not wait for the message being sent")
+	case <-time.After(200 * time.Millisecond):
+	}
+	release()
+	<-finished
+	<-answered
+
+	// No waiting for these: they were done before Finish returned.
+	if _, out := f.call("EmailSubmission/get", map[string]any{"ids": nil}); len(out["list"].([]any)) != 1 {
+		t.Errorf("submissions on record: %v", out["list"])
+	}
+	if !f.filed(email, sent) {
+		t.Error("the draft was not filed")
+	}
+	name, out := f.call("EmailSubmission/set", map[string]any{"create": map[string]any{"s": map[string]any{"identityId": identity, "emailId": second}}})
+	if errorType(name, out) != "serverUnavailable" || len(f.smtp.Messages()) != 1 {
+		t.Errorf("a send after stopping: %s %v, %d sent", name, out, len(f.smtp.Messages()))
+	}
+}
+
+// Two calls made at once to send the same draft, each naming the state it
+// expects, do not both send it: they take turns, and the second finds the
+// state moved on.
+func TestSendsOfOneAccountTakeTurns(t *testing.T) {
+	f := newSendingFixture(t)
+	email := f.create(draft(f.drafts(), "user@example.org", "friend@example.net"))["id"].(string)
+	identity := f.identity("user@example.org")
+	_, got := f.call("EmailSubmission/get", map[string]any{"ids": []string{}})
+	state := got["state"].(string)
+	release := f.smtp.HoldData()
+	defer release()
+
+	results := make(chan string, 2)
+	send := func() {
+		r := f.request([]any{[]any{"EmailSubmission/set", map[string]any{"accountId": f.acct, "ifInState": state,
+			"create": map[string]any{"s": map[string]any{"identityId": identity, "emailId": email}}}, "c"}})
+		name, out := r[0][0].(string), r[0][1].(map[string]any)
+		if name == "error" {
+			results <- out["type"].(string)
+			return
+		}
+		results <- name
+	}
+	go send()
+	waitFor(t, "the message to be on its way", func() bool { return slices.Contains(f.smtp.Commands(), "DATA") })
+	go send()
+	// The second call has nothing to wait for but the first.
+	time.Sleep(200 * time.Millisecond)
+	release()
+	a, b := <-results, <-results
+	if got := []string{a, b}; !slices.Contains(got, "EmailSubmission/set") || !slices.Contains(got, "stateMismatch") {
+		t.Errorf("the two calls answered %q", got)
+	}
+	if n := len(f.smtp.Messages()); n != 1 {
+		t.Errorf("%d messages sent, want 1", n)
+	}
+}
+
 // Once a message has gone, the call that sent it reports it as sent
 // whatever goes wrong afterwards, and does what was asked to be done with
 // the message. A client told that the call failed would send it again.
@@ -404,6 +489,79 @@ func TestBlindCopiesAreNotNamed(t *testing.T) {
 	data := string(f.smtp.Messages()[0].Data)
 	if strings.Contains(data, "hidden@") || strings.Contains(data, "other@") || !strings.Contains(data, "Subject: Hello") {
 		t.Errorf("sent:\n%s", data)
+	}
+}
+
+// A message put into the mailbox by another program may end a line with a
+// carriage return alone. What is sent has every line ending made whole, so
+// a field behind such a line ending is a field, and is read as one before
+// that: taken out if it names blind copies, and checked if it says who the
+// message is from.
+func TestAFieldBehindALoneCarriageReturnIsRead(t *testing.T) {
+	f := newSendingFixture(t)
+	identity := f.identity("user@example.org")
+	send := func(text string) map[string]any {
+		uid := f.imap.DeliverMessage("INBOX", text)
+		f.sweep()
+		_, uids, err := f.idx.Folder(context.Background(), "INBOX")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f.submit(map[string]any{"identityId": identity, "emailId": uids[uid].ID})
+	}
+
+	if e := send("From: User <user@example.org>\r\nTo: friend@example.net\r\nSubject: Hi\rBcc: hidden@example.net\r\n\r\nHi.\r\n"); e != nil {
+		t.Fatal(e)
+	}
+	sent := f.smtp.Messages()[0]
+	if strings.Contains(string(sent.Data), "hidden@") || !slices.Contains(sent.To, "hidden@example.net") {
+		t.Errorf("sent to %q:\n%q", sent.To, sent.Data)
+	}
+
+	e := send("Subject: Hi\rFrom: Other <other@example.com>\r\nFrom: User <user@example.org>\r\nTo: friend@example.net\r\n\r\nHi.\r\n")
+	if e == nil || e["type"] != "invalidEmail" || len(f.smtp.Messages()) != 1 {
+		t.Errorf("two From fields, one behind a carriage return: %v, %d sent", e, len(f.smtp.Messages()))
+	}
+}
+
+// Who a message is from is read by the rules, with no allowance: a field
+// that breaks them may show its reader an address that a forgiving reading
+// passed over.
+func TestTheSenderIsReadStrictly(t *testing.T) {
+	f := newSendingFixture(t)
+	identity := f.identity("user@example.org")
+	for _, from := range []string{
+		"other@example.com (x <user@example.org>",
+		"Other <other@example.com> \"User <user@example.org>",
+		"other@example.com; <user@example.org>",
+		"<user@example.org",
+	} {
+		uid := f.imap.DeliverMessage("INBOX", "From: "+from+"\r\nTo: friend@example.net\r\nSubject: Hi\r\n\r\nHi.\r\n")
+		f.sweep()
+		_, uids, err := f.idx.Folder(context.Background(), "INBOX")
+		if err != nil {
+			t.Fatal(err)
+		}
+		e := f.submit(map[string]any{"identityId": identity, "emailId": uids[uid].ID})
+		if e == nil || e["type"] != "invalidEmail" {
+			t.Errorf("From: %s: %v", from, e)
+		}
+	}
+	if n := len(f.smtp.Messages()); n != 0 {
+		t.Errorf("%d sent", n)
+	}
+
+	// A name in another alphabet, and a list of two the identity allows,
+	// are within the rules.
+	uid := f.imap.DeliverMessage("INBOX", "From: =?utf-8?q?Us=C3=A9r?= <user@example.org>,\r\n User <user@example.org>\r\nSender: user@example.org\r\n"+
+		"To: friend@example.net\r\nSubject: Hi\r\n\r\nHi.\r\n")
+	f.sweep()
+	_, uids, err := f.idx.Folder(context.Background(), "INBOX")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e := f.submit(map[string]any{"identityId": identity, "emailId": uids[uid].ID}); e != nil {
+		t.Error(e)
 	}
 }
 

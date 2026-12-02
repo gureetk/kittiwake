@@ -13,6 +13,7 @@
 package smtpsend
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -317,7 +318,7 @@ func (s *Sender) Send(ctx context.Context, env Envelope, msg []byte) (*Sent, err
 	s.refusals = 0
 	s.mu.Unlock()
 
-	sent, err := c.transaction(env, canonical(msg), utf8Needed)
+	sent, err := c.transaction(env, Canonical(msg), utf8Needed)
 	if err != nil {
 		return nil, err
 	}
@@ -325,16 +326,20 @@ func (s *Sender) Send(ctx context.Context, env Envelope, msg []byte) (*Sent, err
 	return sent, nil
 }
 
-// canonical returns msg with every line ending as CRLF: a carriage return
+// Canonical returns msg with every line ending as CRLF: a carriage return
 // or a line feed on its own becomes the pair. A message that needs no
 // change, which is the usual case, is returned as it is, without a copy.
+//
+// Send does this to what it sends. Whoever reads a message's header to
+// decide about sending it, or takes fields out of it first, has to do it
+// before that, or it reads other lines than the ones that go out.
 //
 // SMTP forbids a client to send either on its own (RFC 5321, 2.3.8), and
 // with reason: servers have differed on whether one ends a line, and so
 // on where a message ends, which lets a message carry a second one past
 // the server it was handed to. A message being forwarded goes out as it
 // came in, so what is in it is not the sender's to vouch for.
-func canonical(msg []byte) []byte {
+func Canonical(msg []byte) []byte {
 	lone := 0
 	for i, c := range msg {
 		switch {
@@ -437,6 +442,18 @@ func isASCII(s string) bool {
 		}
 	}
 	return true
+}
+
+// header returns the header of msg, whose line endings are CRLF: all of it
+// up to the first empty line.
+func header(msg []byte) []byte {
+	if bytes.HasPrefix(msg, []byte("\r\n")) {
+		return nil
+	}
+	if i := bytes.Index(msg, []byte("\r\n\r\n")); i >= 0 {
+		return msg[:i]
+	}
+	return msg
 }
 
 func has8bit(b []byte) bool {
@@ -624,10 +641,15 @@ func (c *conn) transaction(env Envelope, msg []byte, utf8Needed bool) (*Sent, er
 	if ok, _ := c.client.Extension("8BITMIME"); ok && has8bit(msg) {
 		params = append(params, "BODY=8BITMIME")
 	}
-	if utf8Needed {
-		if ok, _ := c.client.Extension("SMTPUTF8"); !ok {
-			return nil, &Error{Kind: Unsupported, Step: StepFrom, Err: errors.New("an address is outside ASCII and the server does not offer SMTPUTF8")}
-		}
+	// An address outside ASCII cannot go without SMTPUTF8. A header field
+	// outside ASCII should not (RFC 6531, 3.4), since 8BITMIME speaks of
+	// the body alone; but servers that do not offer it have long taken
+	// such messages, and refusing to send one would help nobody.
+	offered, _ := c.client.Extension("SMTPUTF8")
+	switch {
+	case utf8Needed && !offered:
+		return nil, &Error{Kind: Unsupported, Step: StepFrom, Err: errors.New("an address is outside ASCII and the server does not offer SMTPUTF8")}
+	case utf8Needed, offered && has8bit(header(msg)):
 		params = append(params, "SMTPUTF8")
 	}
 

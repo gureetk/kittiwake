@@ -348,7 +348,7 @@ func TestNoLoneCarriageReturnIsSent(t *testing.T) {
 
 func TestCanonical(t *testing.T) {
 	clean := []byte("a\r\nb\r\n")
-	if got := canonical(clean); &got[0] != &clean[0] {
+	if got := Canonical(clean); &got[0] != &clean[0] {
 		t.Error("a message with nothing to change was copied")
 	}
 	for in, want := range map[string]string{
@@ -362,7 +362,7 @@ func TestCanonical(t *testing.T) {
 		"a\r\n\nb\r": "a\r\n\r\nb\r\n",
 		"\r\n.\r\n":  "\r\n.\r\n",
 	} {
-		if got := string(canonical([]byte(in))); got != want {
+		if got := string(Canonical([]byte(in))); got != want {
 			t.Errorf("%q became %q, want %q", in, got, want)
 		}
 	}
@@ -375,16 +375,34 @@ func TestExtensionsUsedWhenNeeded(t *testing.T) {
 	if _, err := s.Send(ctx, Envelope{From: user, To: []string{"friend@example.net"}}, message); err != nil {
 		t.Fatal(err)
 	}
-	eight := []byte("Subject: caf\xc3\xa9\r\n\r\nCaf\xc3\xa9.\r\n")
+	eight := []byte("Subject: cafe\r\n\r\nCaf\xc3\xa9.\r\n")
 	if _, err := s.Send(ctx, Envelope{From: user, To: []string{"friend@example.net"}}, eight); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Send(ctx, Envelope{From: user, To: []string{"josé@example.net"}}, message); err != nil {
 		t.Fatal(err)
 	}
+	// A header field outside ASCII needs SMTPUTF8 as an address does; the
+	// body of the message does not come into it.
+	field := []byte("Subject: caf\xc3\xa9\r\n\r\nCafe.\r\n")
+	if _, err := s.Send(ctx, Envelope{From: user, To: []string{"friend@example.net"}}, field); err != nil {
+		t.Fatal(err)
+	}
 	msgs := srv.Messages()
-	if len(msgs[0].Params) != 0 || !slices.Equal(msgs[1].Params, []string{"BODY=8BITMIME"}) || !slices.Equal(msgs[2].Params, []string{"SMTPUTF8"}) {
-		t.Errorf("parameters %q, %q, %q", msgs[0].Params, msgs[1].Params, msgs[2].Params)
+	if len(msgs[0].Params) != 0 || !slices.Equal(msgs[1].Params, []string{"BODY=8BITMIME"}) ||
+		!slices.Equal(msgs[2].Params, []string{"SMTPUTF8"}) || !slices.Equal(msgs[3].Params, []string{"BODY=8BITMIME", "SMTPUTF8"}) {
+		t.Errorf("parameters %q, %q, %q, %q", msgs[0].Params, msgs[1].Params, msgs[2].Params, msgs[3].Params)
+	}
+
+	// A server without SMTPUTF8 is still given such a message, as servers
+	// have long taken them.
+	older := newServer(t, smtptest.Options{EightBitMIME: true})
+	s = newSender(t, older, senderOpts{})
+	if _, err := s.Send(ctx, Envelope{From: user, To: []string{"friend@example.net"}}, field); err != nil {
+		t.Fatal(err)
+	}
+	if got := older.Messages()[0].Params; !slices.Equal(got, []string{"BODY=8BITMIME"}) {
+		t.Errorf("parameters without SMTPUTF8 on offer: %q", got)
 	}
 
 	plain := newServer(t, smtptest.Options{})

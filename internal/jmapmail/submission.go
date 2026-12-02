@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"net/mail"
 	"slices"
 	"sort"
 	"strings"
@@ -269,6 +270,15 @@ func emailSubmissionSet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (
 	}
 	if len(args.Create)+len(args.Update)+len(args.Destroy) > limits.MaxObjectsInSet {
 		return nil, &jmap.MethodError{Type: "requestTooLarge"}
+	}
+
+	// One call at a time for an account. Two that were made at once with
+	// the same draft and the same ifInState would both find the state as
+	// they expect it, and both send. Finish waits here too.
+	src.sending.Lock()
+	defer src.sending.Unlock()
+	if src.finished {
+		return nil, &jmap.MethodError{Type: "serverUnavailable", Description: "the server is stopping"}
 	}
 	oldState, err := src.Index.State(ctx, store.TypeEmailSubmission)
 	if err != nil {
@@ -541,6 +551,11 @@ func createSubmission(ctx context.Context, c *jmap.Call, src *Source, limits jma
 		return nil, &setError{Type: "tooLarge", MaxSize: maxSize, Description: fmt.Sprintf("a message may be at most %d bytes", maxSize)}, nil
 	}
 
+	// What is read here and what is sent have to be the same lines. The
+	// sender makes every line ending CRLF, so that is done first: a field
+	// behind a carriage return on its own would otherwise go unread here,
+	// neither checked nor taken out, and go out as a line of its own.
+	data = smtpsend.Canonical(data)
 	header := parseHeader(data)
 	env, serr := envelope(src, identity, header, fields["envelope"])
 	if serr != nil {
@@ -585,6 +600,23 @@ func gone(err error) bool {
 		errors.Is(err, imapread.ErrNoFolder) || errors.Is(err, imapread.ErrRenumbered)
 }
 
+// strictAddresses reads an address list as RFC 5322 writes one, and
+// reports false for a list that breaks the rules or is empty. Who a
+// message is from is read this way before it is sent. The reading used for
+// showing a message makes what it can of a field that breaks the rules,
+// and may see fewer addresses in it than the one who receives it does.
+func strictAddresses(v string) ([]string, bool) {
+	list, err := (&mail.AddressParser{WordDecoder: wordDecoder}).ParseList(unfold(v))
+	if err != nil || len(list) == 0 {
+		return nil, false
+	}
+	out := make([]string, len(list))
+	for i, a := range list {
+		out[i] = a.Address
+	}
+	return out, true
+}
+
 // envelope works out who a message is from and to, as SMTP carries it:
 // the envelope the client gave, or one made from the message's header as
 // RFC 8621 (7) says. The header's From must be the identity's, and the
@@ -599,12 +631,12 @@ func envelope(src *Source, identity store.Identity, header []field, raw json.Raw
 	if len(froms) != 1 {
 		return env, &setError{Type: "invalidEmail", Properties: []string{"from"}, Description: "the message needs one From field"}
 	}
-	from := asAddresses(froms[0])
-	if len(from) == 0 {
-		return env, &setError{Type: "invalidEmail", Properties: []string{"from"}, Description: "the message's From field holds no address"}
+	from, ok := strictAddresses(froms[0])
+	if !ok {
+		return env, &setError{Type: "invalidEmail", Properties: []string{"from"}, Description: "the message's From field cannot be read as addresses"}
 	}
 	for _, a := range from {
-		if !allowed(a.Email) {
+		if !allowed(a) {
 			return env, &setError{Type: "forbiddenFrom", Description: "the message is from an address its identity does not allow"}
 		}
 	}
@@ -650,12 +682,15 @@ func envelope(src *Source, identity store.Identity, header []field, raw json.Raw
 		if senders := values(header, "Sender"); len(senders) > 1 {
 			return env, &setError{Type: "invalidEmail", Properties: []string{"sender"}, Description: "the message has more than one Sender field"}
 		} else if len(senders) == 1 {
-			list, prop = asAddresses(senders[0]), "sender"
+			list, prop = nil, "sender"
+			if got, ok := strictAddresses(senders[0]); ok {
+				list = got
+			}
 		}
 		if len(list) != 1 {
 			return env, &setError{Type: "invalidEmail", Properties: []string{prop}, Description: "the message's " + prop + " must name one address to send from"}
 		}
-		env.From = list[0].Email
+		env.From = list[0]
 		if !allowed(env.From) {
 			env.From = identity.Email
 		}
