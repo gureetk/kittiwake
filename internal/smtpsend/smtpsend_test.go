@@ -217,6 +217,48 @@ func TestRefusedLoginBacksOff(t *testing.T) {
 	}
 }
 
+// A login that works ends the pause after a refusal, even one that was
+// under way when the refusal came: the password has been put right since.
+func TestALoginThatWorksEndsThePause(t *testing.T) {
+	srv := newServer(t, smtptest.Options{})
+	var reads atomic.Int32
+	asked := make(chan struct{})
+	release := make(chan struct{})
+	s := newSender(t, srv, senderOpts{password: func() (string, error) {
+		switch reads.Add(1) {
+		case 1:
+			close(asked)
+			<-release
+			return password, nil
+		case 2:
+			return "wrong", nil
+		}
+		return password, nil
+	}})
+	env := Envelope{From: user, To: []string{"friend@example.net"}}
+	ctx := context.Background()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.Send(ctx, env, message)
+		done <- err
+	}()
+	<-asked
+	if _, err := s.Send(ctx, env, message); err == nil {
+		t.Fatal("a wrong password was accepted")
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("the login under way: %v", err)
+	}
+	if _, err := s.Send(ctx, env, message); err != nil {
+		t.Errorf("a login after one that worked: %v", err)
+	}
+	if n := len(srv.Messages()); n != 2 {
+		t.Errorf("%d messages sent, want 2", n)
+	}
+}
+
 func TestPasswordUnreadable(t *testing.T) {
 	srv := newServer(t, smtptest.Options{})
 	s := newSender(t, srv, senderOpts{password: func() (string, error) { return "", errors.New("no such file") }})

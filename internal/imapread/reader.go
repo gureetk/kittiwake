@@ -394,8 +394,12 @@ func (r *Reader) dial(ctx context.Context) (*conn, error) {
 		ic.Close()
 		return nil, err
 	}
+	// A login that worked ends the pause as well as the count. It may have
+	// been under way when another was refused, on a password that has been
+	// put right since, and would otherwise leave every later one waiting
+	// out a pause for nothing.
 	r.logins.mu.Lock()
-	r.logins.refusals, r.logins.refused = 0, nil
+	r.logins.refusals, r.logins.refused, r.logins.quietTill = 0, nil, time.Time{}
 	r.logins.mu.Unlock()
 	return &conn{Conn: ic, caps: caps}, nil
 }

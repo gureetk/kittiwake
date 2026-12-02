@@ -3,6 +3,7 @@ package imapread
 import (
 	"context"
 	"errors"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -393,6 +394,61 @@ func TestMoveIsNotRepeated(t *testing.T) {
 	}
 	if n := srv.Count("UID COPY"); n != 1 {
 		t.Fatalf("UID COPY was sent %d times, want once", n)
+	}
+}
+
+// A server's counts are not taken as the measure of what to make room
+// for: a folder said to hold four thousand million messages, or a COPYUID
+// that names millions of UIDs for one message moved, costs no more than
+// what the server actually sends.
+func TestNumbersFromTheServerAreNotTrustedWithMemory(t *testing.T) {
+	var copies atomic.Int64
+	srv := imaptest.NewScripted(t, func(c *imaptest.Conn) {
+		c.Send(scriptedGreeting)
+		c.Serve(func(name, args string) []string {
+			switch name {
+			case "EXAMINE", "SELECT":
+				return []string{"* 4294967295 EXISTS", "* OK [UIDVALIDITY 7] ok", "* OK [UIDNEXT 3] ok", "{tag} OK done"}
+			case "UID FETCH":
+				return []string{`* 1 FETCH (UID 1 FLAGS (\Seen))`, "* 2 FETCH (UID 2 FLAGS ())", "{tag} OK done"}
+			case "UID COPY":
+				if copies.Add(1) == 1 {
+					return []string{"{tag} OK [COPYUID 9 1:4000000 1] done"}
+				}
+				return []string{"{tag} OK [COPYUID 9 1 5,1:4000000] done"}
+			}
+			return scriptedLogin(name)
+		})
+	})
+	r, _ := newReader(t, srv, "pw")
+	ctx := context.Background()
+	allocated := func(do func()) uint64 {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		do()
+		runtime.ReadMemStats(&after)
+		return after.TotalAlloc - before.TotalAlloc
+	}
+	const most = 32 << 20
+
+	var contents *Contents
+	var err error
+	if n := allocated(func() { contents, err = r.Contents(ctx, "INBOX") }); n > most {
+		t.Errorf("listing a folder of two messages took %d MB", n>>20)
+	}
+	if err != nil || len(contents.Flags) != 2 {
+		t.Errorf("listed %v, %v", contents, err)
+	}
+
+	// The UIDs the message left and reached, in turn.
+	for range 2 {
+		var moved Moved
+		if n := allocated(func() { moved, err = NewWriter(r).Move(ctx, "INBOX", 7, []uint32{1}, "Archive") }); n > most {
+			t.Errorf("moving one message took %d MB", n>>20)
+		}
+		if err != nil || moved.UIDValidity != 9 || moved.UIDs != nil {
+			t.Errorf("moved %+v, %v", moved, err)
+		}
 	}
 }
 

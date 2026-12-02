@@ -63,6 +63,9 @@ func (r *Reader) Folders(ctx context.Context) ([]Folder, error) {
 		var opts *imap.ListOptions
 		extended := c.caps.Has(imap.CapListExtended) || c.caps.Has(imap.CapIMAP4rev2)
 		if extended {
+			// SPECIAL-USE is a return option of RFC 6154 only, not of
+			// IMAP4rev2 (RFC 9051), whose servers must answer an option they
+			// do not know with BAD. They send the attributes unasked.
 			opts = &imap.ListOptions{ReturnSubscribed: true, ReturnSpecialUse: c.caps.Has(imap.CapSpecialUse)}
 		}
 		var list []*imap.ListData
@@ -206,8 +209,10 @@ func (r *Reader) Contents(ctx context.Context, name string) (*Contents, error) {
 		if err != nil {
 			return err
 		}
+		// The server's count of messages is a hint for the size of the map
+		// and no more: a server may say what it likes.
 		out = &Contents{UIDValidity: data.UIDValidity, UIDNext: uint32(data.UIDNext), HighestModSeq: data.HighestModSeq,
-			Flags: make(map[uint32][]string, data.NumMessages)}
+			Flags: make(map[uint32][]string, min(data.NumMessages, 1<<16))}
 		if data.NumMessages == 0 {
 			return nil
 		}

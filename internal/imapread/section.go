@@ -5,10 +5,11 @@ import (
 	"errors"
 	"io"
 	"sync"
-	"time"
 
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
+
+	"github.com/gureetk/kittiwake/internal/imapconn"
 )
 
 // ErrNoMessage is returned by Open for a message that is not in the folder.
@@ -74,6 +75,15 @@ func (r *Reader) openOn(c *conn, name string, validity, uid uint32, item *imap.F
 	}
 	// As for Structure; see recheck.
 	sr, refused, err := r.fetchSection(c, uid, item)
+	if reused && err == nil && sr.size == 0 {
+		// Nothing at all is what some servers send for a message that has
+		// gone since the folder was opened, where others send no answer or
+		// refuse (RFC 2180, 4.1). It is not believed of a folder that was
+		// not opened afresh either. A section that really is empty is
+		// empty the second time too.
+		sr.end()
+		refused, err = true, errContent
+	}
 	if reused && (refused || errors.Is(err, ErrNoMessage)) {
 		if _, err := c.examine(name, validity); err != nil {
 			return nil, err
@@ -88,41 +98,24 @@ func (r *Reader) openOn(c *conn, name string, validity, uid uint32, item *imap.F
 // server answered the fetch with NO or BAD.
 func (r *Reader) fetchSection(c *conn, uid uint32, item *imap.FetchItemBodySection) (sr *sectionReader, refused bool, err error) {
 	sr = &sectionReader{r: r, c: c}
-	sr.watchdog = time.AfterFunc(r.commandTimeout, c.Cut)
+	sr.watchdog = c.Watch(r.commandTimeout)
 	sr.cmd = c.Client.Fetch(imap.UIDSetNum(imap.UID(uid)), &imap.FetchOptions{UID: true, BodySection: []*imap.FetchItemBodySection{item}})
 
+	// The library hands a fetch by UID only the answers that carry a UID
+	// it asked for, so a section that arrives here is this message's.
 	for {
 		msg := sr.cmd.Next()
 		if msg == nil {
 			break
 		}
-		// The UID and the section may come in either order. Only a fetch of
-		// this message carries a section, since nothing else asked for one;
-		// a UID that says otherwise rules a message out.
-		other := false
 		for {
 			it := msg.Next()
 			if it == nil {
 				break
 			}
-			switch it := it.(type) {
-			case imapclient.FetchItemDataUID:
-				other = uint32(it.UID) != uid
-			case imapclient.FetchItemDataBodySection:
-				if it.Literal == nil {
-					continue
-				}
-				if other {
-					if _, err := io.Copy(io.Discard, it.Literal); err != nil {
-						sr.watchdog.Stop()
-						c.Cut()
-						sr.cmd.Close()
-						return nil, false, errContent
-					}
-					continue
-				}
-				sr.body = it.Literal
-				sr.watchdog.Reset(r.commandTimeout)
+			if section, ok := it.(imapclient.FetchItemDataBodySection); ok && section.Literal != nil {
+				sr.body, sr.size = section.Literal, section.Literal.Size()
+				sr.watchdog.More(r.commandTimeout)
 				return sr, false, nil
 			}
 		}
@@ -153,15 +146,25 @@ type sectionReader struct {
 	c        *conn
 	cmd      *imapclient.FetchCommand
 	body     io.Reader
-	watchdog *time.Timer
+	size     int64 // of the section, as the server announced it
+	got      int64 // how much of it has been read
+	watchdog *imapconn.Watchdog
 
-	once sync.Once
-	done bool // the whole section has been read
+	once  sync.Once
+	done  bool // the whole section has been read
+	short bool // the connection ended before the section did
 }
 
 func (sr *sectionReader) Read(p []byte) (int, error) {
 	n, err := sr.body.Read(p)
-	sr.watchdog.Reset(sr.r.commandTimeout)
+	sr.got += int64(n)
+	sr.watchdog.More(sr.r.commandTimeout)
+	if errors.Is(err, io.EOF) && sr.got < sr.size {
+		// The library ends a section where the connection ends, as if
+		// that were the end of it.
+		sr.short = true
+		return n, errContent
+	}
 	if errors.Is(err, io.EOF) {
 		sr.done = true
 		return n, io.EOF
@@ -176,24 +179,43 @@ func (sr *sectionReader) Read(p []byte) (int, error) {
 
 // Close ends the transfer. A section that was read to the end leaves the
 // connection fit for more work; one that was not is cut off, since reading
-// the rest only to throw it away could take long.
+// the rest only to throw it away could take long. It reports a transfer
+// that did not end as it should have, in case what was read is not to be
+// relied on.
 func (sr *sectionReader) Close() error {
+	var err error
 	sr.once.Do(func() {
 		if !sr.done {
 			sr.fail()
 			return
 		}
-		err := sr.cmd.Close()
-		sr.watchdog.Stop()
-		sr.r.put(sr.c, err != nil || sr.c.Closed())
+		broken := sr.end() != nil
+		if broken {
+			err = errContent
+		}
+		sr.r.put(sr.c, broken || sr.c.Closed())
 	})
-	return nil
+	return err
+}
+
+// end finishes the command once the section has been read, and reports
+// how it ended. The connection stays with the reader.
+func (sr *sectionReader) end() error {
+	err := sr.cmd.Close()
+	sr.watchdog.Stop()
+	return err
 }
 
 // fail cuts the connection and hands it back as broken.
 func (sr *sectionReader) fail() {
 	sr.watchdog.Stop()
 	sr.c.Cut()
+	if sr.short {
+		// The library goes on reading the connection once a section has
+		// ended, and Close would read the rest of this one at the same
+		// time. With the connection cut, the library soon stops.
+		<-sr.c.Client.Closed()
+	}
 	sr.cmd.Close()
 	sr.r.put(sr.c, true)
 }

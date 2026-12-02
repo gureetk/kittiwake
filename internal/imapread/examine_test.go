@@ -29,6 +29,12 @@ type lazyServer struct {
 	hangUp  bool       // cut the connection after a fetch that finds nothing
 	conns   [][]string // the commands each connection sent, in order
 	open    []*imaptest.Conn
+
+	// goneAs, when set, is how a fetch of the content of a message that is
+	// gone, though still in the session's view, ends: after an empty
+	// section, with "OK" or "NO" (RFC 2180, 4.1).
+	goneAs string
+	blank  map[uint32]bool // messages whose content is empty
 }
 
 type lazyFolder struct {
@@ -168,6 +174,12 @@ func (s *lazyServer) answer(name, args string, open *string, view *[]uint32) (li
 		seq := slices.Index(*view, uint32(uid)) + 1
 		if strings.Contains(items, "BODYSTRUCTURE") {
 			return []string{fmt.Sprintf(`* %d FETCH (UID %d BODYSTRUCTURE ("TEXT" "PLAIN" NIL NIL %q "7BIT" %d 1))`, seq, uid, text, len(text)), "{tag} OK done"}, false
+		}
+		if s.goneAs != "" && !slices.Contains(s.folders[*open].uids, uint32(uid)) {
+			return []string{fmt.Sprintf("* %d FETCH (UID %d BODY[] {0}", seq, uid), ")", "{tag} " + s.goneAs + " gone"}, false
+		}
+		if s.blank[uint32(uid)] {
+			text = ""
 		}
 		return []string{fmt.Sprintf("* %d FETCH (UID %d BODY[] {%d}", seq, uid, len(text)), text + ")", "{tag} OK done"}, false
 	}
@@ -688,5 +700,64 @@ func TestADroppedConnectionIsReplaced(t *testing.T) {
 	}
 	if n := srv.Connections(); n != rounds+2 {
 		t.Errorf("%d connections, want %d", n, rounds+2)
+	}
+}
+
+// Some servers answer a fetch of a message that has gone since the folder
+// was opened with an empty section, then OK or NO. On a folder that was
+// not opened afresh that is not believed: the folder is opened again and
+// the message found missing, once.
+func TestAnEmptySectionOfAMessageGoneIsNotContent(t *testing.T) {
+	for _, status := range []string{"NO", "OK"} {
+		t.Run(status, func(t *testing.T) {
+			srv := newLazyServer(t)
+			r, _ := newReader(t, srv, "pw")
+			structureOf(t, r, "INBOX", 7, 1)
+			srv.mu.Lock()
+			srv.goneAs = status
+			srv.folders["INBOX"].uids = []uint32{1}
+			srv.mu.Unlock()
+
+			n := len(srv.commands())
+			rc, err := r.Open(context.Background(), "INBOX", 7, 2, Section{})
+			if err == nil {
+				data, err := io.ReadAll(rc)
+				t.Errorf("a message that is gone gave %q, %v, closing: %v", data, err, rc.Close())
+			} else if !errors.Is(err, ErrNoMessage) {
+				t.Errorf("a message that is gone: %v", err)
+			}
+			want := []string{"UID FETCH", "EXAMINE", "UID FETCH"}
+			if got := since(srv.commands(), n); !slices.Equal(got, want) {
+				t.Errorf("sent %v, want %v", got, want)
+			}
+			if got := sectionOf(t, r, "INBOX", 7, 1); got != "INBOX 1" {
+				t.Errorf("after a message that is gone: %q", got)
+			}
+		})
+	}
+}
+
+// A section that really is empty is empty when asked again, and is read
+// as empty.
+func TestAnEmptySectionIsRead(t *testing.T) {
+	srv := newLazyServer(t)
+	srv.blank = map[uint32]bool{2: true}
+	r, _ := newReader(t, srv, "pw")
+	n := len(srv.commands())
+	if got := sectionOf(t, r, "INBOX", 7, 2); got != "" {
+		t.Errorf("on a folder opened afresh: %q", got)
+	}
+	if got := since(srv.commands(), n); !slices.Equal(got, []string{"EXAMINE", "UID FETCH"}) {
+		t.Errorf("on a folder opened afresh, sent %v", got)
+	}
+	n = len(srv.commands())
+	if got := sectionOf(t, r, "INBOX", 7, 2); got != "" {
+		t.Errorf("on a folder that was open: %q", got)
+	}
+	if got := since(srv.commands(), n); !slices.Equal(got, []string{"UID FETCH", "EXAMINE", "UID FETCH"}) {
+		t.Errorf("on a folder that was open, sent %v", got)
+	}
+	if n := srv.Connections(); n != 1 {
+		t.Errorf("%d connections, want 1", n)
 	}
 }

@@ -139,6 +139,34 @@ func TestFoldersOnAPlainServer(t *testing.T) {
 	}
 }
 
+// An IMAP4rev2 server that does not offer SPECIAL-USE need not know it as
+// a LIST option, and is not asked for it. It names special folders unasked.
+func TestFoldersOnAnIMAP4rev2Server(t *testing.T) {
+	srv := imaptest.NewScripted(t, func(c *imaptest.Conn) {
+		c.Send("* OK [CAPABILITY IMAP4rev2 AUTH=PLAIN] ready")
+		c.Serve(func(name, args string) []string {
+			switch name {
+			case "AUTHENTICATE":
+				return []string{"{tag} OK [CAPABILITY IMAP4rev2] logged in"}
+			case "LIST":
+				if strings.Contains(strings.ToUpper(args), "SPECIAL-USE") {
+					return []string{"{tag} BAD unknown option"}
+				}
+				return []string{`* LIST (\Subscribed) "/" INBOX`, `* LIST (\Subscribed \Sent) "/" Sent`, "{tag} OK done"}
+			}
+			return nil
+		})
+	})
+	r, _ := newReader(t, srv, "pw")
+	folders, err := r.Folders(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(folders) != 2 || folders[1].Name != "Sent" || folders[1].SpecialUse != `\Sent` || !folders[1].Subscribed {
+		t.Errorf("folders %+v", folders)
+	}
+}
+
 func TestStatusesAndContents(t *testing.T) {
 	srv := imaptest.NewServer(t)
 	srv.CreateFolder("Archive")
@@ -311,6 +339,48 @@ func TestSectionClosedEarly(t *testing.T) {
 	}
 	if n := srv.Connections(); n != 2 {
 		t.Errorf("%d connections, want 2", n)
+	}
+}
+
+// A section that stops short of the size the server announced, because
+// the connection ended, is a failure and not the end of the section. So is
+// one whose fetch the server then refuses.
+func TestASectionCutShortIsAFailure(t *testing.T) {
+	for _, end := range []string{"hang up", "refuse"} {
+		t.Run(end, func(t *testing.T) {
+			srv := imaptest.NewScripted(t, func(c *imaptest.Conn) {
+				c.Send(scriptedGreeting)
+				c.Serve(func(name, args string) []string {
+					switch name {
+					case "AUTHENTICATE":
+						return []string{"{tag} OK [CAPABILITY IMAP4rev1] logged in"}
+					case "EXAMINE":
+						return []string{"* 1 EXISTS", "* OK [UIDVALIDITY 7] ok", "* OK [UIDNEXT 2] ok", "{tag} OK [READ-ONLY] done"}
+					case "UID FETCH":
+						if end == "refuse" {
+							return []string{"* 1 FETCH (UID 1 BODY[] {10}", "0123456789)", "{tag} NO cannot"}
+						}
+						c.Send("* 1 FETCH (UID 1 BODY[] {40}", "0123456789")
+						c.Close()
+						return []string{}
+					}
+					return nil
+				})
+			})
+			r, _ := newReader(t, srv, "pw")
+			rc, err := r.Open(context.Background(), "INBOX", 7, 1, Section{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := io.ReadAll(rc)
+			cerr := rc.Close()
+			if end == "hang up" && err == nil {
+				t.Errorf("read %q of 40 bytes, and no error", data)
+			}
+			if end == "refuse" && (err != nil || cerr == nil) {
+				t.Errorf("read %q, %v; closing: %v", data, err, cerr)
+			}
+		})
 	}
 }
 
@@ -717,5 +787,47 @@ func TestReadersSetApartShareARefusal(t *testing.T) {
 	r.logins.mu.Unlock()
 	if refusals != 0 {
 		t.Errorf("%d refusals still counted after a login that worked", refusals)
+	}
+}
+
+// A login that works ends the pause after a refusal, even one that was
+// under way when the refusal came: the password has been put right since.
+func TestALoginThatWorksEndsThePause(t *testing.T) {
+	srv := imaptest.NewServer(t)
+	r, _ := newReader(t, srv, imaptest.Password)
+	asked := make(chan struct{})
+	release := make(chan struct{})
+	r.opts.Password = func() (string, error) {
+		close(asked)
+		<-release
+		return imaptest.Password, nil
+	}
+	apart := r.Apart(1)
+	t.Cleanup(apart.Close)
+	apart.opts.Password = func() (string, error) { return "wrong password", nil }
+	ctx := context.Background()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.Folders(ctx)
+		done <- err
+	}()
+	<-asked
+	if _, err := apart.Folders(ctx); err == nil {
+		t.Fatal("a wrong password was accepted")
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("the login under way: %v", err)
+	}
+
+	later := r.Apart(1)
+	t.Cleanup(later.Close)
+	later.opts.Password = func() (string, error) { return imaptest.Password, nil }
+	if _, err := later.Folders(ctx); err != nil {
+		t.Errorf("a login after one that worked: %v", err)
+	}
+	if n := srv.Logins(); n != 3 {
+		t.Errorf("%d logins, want 3", n)
 	}
 }
