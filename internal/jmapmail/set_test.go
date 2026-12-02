@@ -200,6 +200,50 @@ func TestEmailSetDestroy(t *testing.T) {
 	}
 }
 
+// A message both updated and destroyed in one call is destroyed where it
+// is. Its update is checked, and not carried out: a move first would leave
+// the message alive in the folder it went to.
+func TestEmailSetUpdateAndDestroy(t *testing.T) {
+	f := newWritableFixture(t, imap.CapMove, imap.CapUIDPlus)
+	id, uid := f.id("attachment"), f.uids["attachment"]
+	bad := f.id("alternative")
+	garden := f.mailbox("Projects/Garden")
+	// The same holds for a message made in the same call and named by its
+	// creation id.
+	out := f.set(map[string]any{
+		"create": map[string]any{"k": map[string]any{
+			"mailboxIds": map[string]bool{f.mailbox("INBOX"): true},
+			"subject":    "Short-lived",
+			"textBody":   []map[string]any{{"partId": "t", "type": "text/plain"}},
+			"bodyValues": map[string]any{"t": map[string]any{"value": "Gone soon.\n"}},
+		}},
+		"update": map[string]any{
+			id:   map[string]any{"mailboxIds": map[string]any{garden: true}, "keywords/$flagged": true},
+			bad:  map[string]any{"subject": "no"},
+			"#k": map[string]any{"mailboxIds": map[string]any{garden: true}},
+		},
+		"destroy": []string{id, bad, "#k"},
+	})
+	made, _ := out["created"].(map[string]any)["k"].(map[string]any)["id"].(string)
+	if asJSON(out["updated"]) != `{"#k":null,"`+id+`":null}` || setErr(out, "notUpdated", bad)["type"] != "invalidProperties" {
+		t.Errorf("updated %v, not updated %v", out["updated"], out["notUpdated"])
+	}
+	if destroyed := strs(out["destroyed"]); made == "" || !slices.Equal(destroyed, []string{id, bad, made}) {
+		t.Errorf("destroyed %v, made %q", destroyed, made)
+	}
+	if uids := f.serverFlagsUIDs("Projects/Garden"); len(uids) != 0 {
+		t.Errorf("Projects/Garden holds %v", uids)
+	}
+	if slices.Contains(f.serverFlagsUIDs("INBOX"), uid) {
+		t.Error("the message is still in the inbox")
+	}
+	f.sweep()
+	_, got := f.call("Email/query", map[string]any{"filter": map[string]any{"inMailbox": garden}})
+	if ids := got["ids"].([]any); len(ids) != 0 {
+		t.Errorf("after a sync Projects/Garden holds %v", ids)
+	}
+}
+
 // serverFlagsUIDs returns the UIDs in a folder on the server.
 func (f *fixture) serverFlagsUIDs(folder string) []uint32 {
 	f.t.Helper()

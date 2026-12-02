@@ -157,6 +157,13 @@ func emailSet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (any, error
 		emails[e.ID] = e
 	}
 
+	// A message also to be destroyed has its update checked, so that a bad
+	// patch is still refused, but not carried out: moved first, it would be
+	// destroyed where it no longer is, and live on where it went.
+	destroying := map[string]bool{}
+	for _, id := range args.Destroy {
+		destroying[ids[id]] = true
+	}
 	w := &writer{ctx: ctx, src: src, boxes: byID, failed: map[string]*setError{}}
 	var changes []change
 	notUpdated := map[string]*setError{}
@@ -171,7 +178,9 @@ func emailSet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (any, error
 			notUpdated[id] = serr
 			continue
 		}
-		changes = append(changes, ch)
+		if !destroying[e.ID] {
+			changes = append(changes, ch)
+		}
 	}
 	var doomed []store.Email
 	notDestroyed := map[string]*setError{}

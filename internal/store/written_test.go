@@ -168,3 +168,41 @@ func TestRecordRemoved(t *testing.T) {
 		t.Error("the sync after removing changed the state")
 	}
 }
+
+// A mailbox's unread threads count the threads with a message in it and an
+// unread message anywhere. So when Kittiwake reads or removes a message,
+// every mailbox of its thread has changed, not only the message's own.
+func TestRecordChangesEveryMailboxOfTheThread(t *testing.T) {
+	a, uids, boxes := twoFolders(t)
+	first, reply := uids[1].ID, uids[3].ID
+	record(t, a, &Written{
+		Moves: []WrittenMove{{ID: reply, Mailbox: boxes["Archive"], UIDValidity: 9, UID: 1}},
+		Flags: []WrittenFlags{{ID: reply, Flags: FlagSeen}},
+	})
+	unreadThreads := func() int {
+		t.Helper()
+		_, counts, _, err := a.MailboxCounts(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return counts[boxes["Archive"]].UnreadThreads
+	}
+	for _, step := range []struct {
+		what   string
+		w      *Written
+		unread int
+	}{
+		{"read", &Written{Flags: []WrittenFlags{{ID: first, Flags: FlagSeen}}}, 0},
+		{"unread again", &Written{Flags: []WrittenFlags{{ID: first}}}, 1},
+		{"removed", &Written{Removed: []string{first}}, 0},
+	} {
+		boxState := state(t, a, TypeMailbox)
+		record(t, a, step.w)
+		if got := unreadThreads(); got != step.unread {
+			t.Fatalf("%s: the archive has %d unread threads, want %d", step.what, got, step.unread)
+		}
+		if c := changes(t, a, TypeMailbox, boxState); !sameSet(c.Updated, []string{boxes["INBOX"], boxes["Archive"]}) {
+			t.Errorf("%s: mailbox changes %+v, want the inbox and the archive", step.what, c)
+		}
+	}
+}

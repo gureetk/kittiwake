@@ -78,10 +78,14 @@ type queryChangesArgs struct {
 // from the change log: every message that changed in any way since the old
 // state is reported as removed, and those of them in the results now as
 // added, at their place. RFC 8620 allows this, since a client applies the
-// removals before the additions and ends up with the right list. With
-// threads collapsed, a change to one message can change which message
-// stands for its thread, so every message of a changed thread is treated
-// as changed.
+// removals before the additions and ends up with the right list.
+//
+// With threads collapsed, a change to one message can change which message
+// stands for its thread, and with a condition on the keywords of a thread,
+// whether the other messages of the thread match. For those queries every
+// message of a changed thread, and of the thread of a changed message, is
+// treated as changed. Other queries leave them out, so as not to use up
+// maxChanges for nothing.
 func emailQueryChanges(ctx context.Context, c *jmap.Call) (any, error) {
 	var args queryChangesArgs
 	if err := c.Decode(&args); err != nil {
@@ -117,13 +121,18 @@ func emailQueryChanges(ctx context.Context, c *jmap.Call) (any, error) {
 			changed[id] = true
 		}
 	}
-	if args.CollapseThreads {
+	if args.CollapseThreads || threadCondition(q.Filter) {
+		// A message created or destroyed changed its thread in the log; one
+		// read, flagged or moved did not, and its thread is looked up.
 		threadChanges, err := allChanges(ctx, src.Index, store.TypeThread, args.SinceQueryState)
 		if err != nil {
 			return nil, err
 		}
-		threads := slices.Concat(threadChanges.Created, threadChanges.Updated)
-		members, _, err := src.Index.Threads(ctx, threads)
+		of, err := src.Index.ThreadsOf(ctx, emailChanges.Updated)
+		if err != nil {
+			return nil, err
+		}
+		members, _, err := src.Index.Threads(ctx, slices.Concat(threadChanges.Created, threadChanges.Updated, of))
 		if err != nil {
 			return nil, err
 		}
@@ -135,7 +144,26 @@ func emailQueryChanges(ctx context.Context, c *jmap.Call) (any, error) {
 		// A thread's messages before the change may have moved to another
 		// thread or gone; those are among the changed messages already.
 	}
+	return queryChangesAnswer(args.AccountID, args.SinceQueryState, state, ids, changed, args.MaxChanges, args.CalculateTotal)
+}
 
+// threadCondition reports whether a filter has, at any depth, a condition
+// on the keywords of a message's thread.
+func threadCondition(f store.Filter) bool {
+	switch f := f.(type) {
+	case store.Condition:
+		return f.AllInThreadHaveKeyword != "" || f.SomeInThreadHaveKeyword != "" || f.NoneInThreadHaveKeyword != ""
+	case store.Operator:
+		return slices.ContainsFunc(f.Conditions, threadCondition)
+	}
+	return false
+}
+
+// queryChangesAnswer is the answer to Foo/queryChanges (RFC 8620, 5.6)
+// for a query whose results are ids now, at state, when the objects in
+// changed are all that may have changed since the state since. Each of
+// them is removed, and those in the results now added at their place.
+func queryChangesAnswer(accountID, since, state string, ids []string, changed map[string]bool, maxChanges *int, total bool) (map[string]any, error) {
 	removed := []string{}
 	for id := range changed {
 		removed = append(removed, id)
@@ -147,17 +175,17 @@ func emailQueryChanges(ctx context.Context, c *jmap.Call) (any, error) {
 			added = append(added, map[string]any{"id": id, "index": i})
 		}
 	}
-	if args.MaxChanges != nil && len(removed)+len(added) > *args.MaxChanges {
+	if maxChanges != nil && len(removed)+len(added) > *maxChanges {
 		return nil, &jmap.MethodError{Type: "tooManyChanges"}
 	}
 	out := map[string]any{
-		"accountId":     args.AccountID,
-		"oldQueryState": args.SinceQueryState,
+		"accountId":     accountID,
+		"oldQueryState": since,
 		"newQueryState": state,
 		"removed":       removed,
 		"added":         added,
 	}
-	if args.CalculateTotal {
+	if total {
 		out["total"] = len(ids)
 	}
 	return out, nil

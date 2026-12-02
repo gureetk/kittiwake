@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"slices"
 	"testing"
@@ -10,7 +11,8 @@ import (
 
 // A client that follows the change log in pages of random size always ends
 // up knowing exactly the messages and threads that exist, and is never told
-// of a change to something it has not heard of.
+// of a change to something it has not heard of. Every mailbox whose counts
+// a sync changed is among the mailboxes changed.
 func TestChangesFollowedByAClient(t *testing.T) {
 	for seed := range uint64(12) {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) { followChanges(t, seed) })
@@ -22,7 +24,7 @@ func followChanges(t *testing.T, seed uint64) {
 	st, a := open(t)
 	st.tombstones = 1000
 	ctx := context.Background()
-	apply(t, a, &Batch{Folders: inbox()})
+	apply(t, a, &Batch{Folders: append(inbox(), FolderInfo{Name: "Lists", Delimiter: "/", Selectable: true})})
 
 	type client struct {
 		state string
@@ -61,8 +63,8 @@ func followChanges(t *testing.T, seed uint64) {
 	}
 
 	// The server's folders, as UID to Message-ID, and the next UID of each.
-	folders := map[string]map[uint32]string{"INBOX": {}, "Archive": {}}
-	next := map[string]uint32{"INBOX": 1, "Archive": 1}
+	folders := map[string]map[uint32]string{"INBOX": {}, "Archive": {}, "Lists": {}}
+	next := map[string]uint32{"INBOX": 1, "Archive": 1, "Lists": 1}
 	conversation := 0
 	add := func(folder, msgid string, refs []string) NewEmail {
 		uid := next[folder]
@@ -71,6 +73,7 @@ func followChanges(t *testing.T, seed uint64) {
 		e := newEmail(uid, msgid)
 		e.Size = int64(len(msgid))
 		e.References = refs
+		e.Flags = Flags(rng.IntN(16))
 		return e
 	}
 	pick := func(folder string) (uint32, bool) {
@@ -87,7 +90,7 @@ func followChanges(t *testing.T, seed uint64) {
 
 	for round := range 60 {
 		var syncs []FolderSync
-		for _, folder := range []string{"INBOX", "Archive"} {
+		for _, folder := range []string{"INBOX", "Archive", "Lists"} {
 			s := FolderSync{Name: folder, UIDValidity: 1}
 			for range rng.IntN(3) {
 				switch rng.IntN(4) {
@@ -122,7 +125,23 @@ func followChanges(t *testing.T, seed uint64) {
 		for i := range syncs {
 			syncs[i].SyncedUID = next[syncs[i].Name] - 1
 		}
+		_, countsBefore, _, err := a.MailboxCounts(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		boxState := state(t, a, TypeMailbox)
 		apply(t, a, &Batch{Syncs: syncs})
+		_, countsAfter, _, err := a.MailboxCounts(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		told := changes(t, a, TypeMailbox, boxState).Updated
+		for _, id := range slices.Concat(slices.Collect(maps.Keys(countsBefore)), slices.Collect(maps.Keys(countsAfter))) {
+			if countsBefore[id] != countsAfter[id] && !slices.Contains(told, id) {
+				t.Fatalf("round %d: the counts of mailbox %s went from %+v to %+v, and it is not among the changed %v",
+					round, id, countsBefore[id], countsAfter[id], told)
+			}
+		}
 
 		if round%3 == 0 || round == 59 {
 			follow(&emailsClient, TypeEmail)

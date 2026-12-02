@@ -41,6 +41,10 @@ func (a *Account) RenameMailbox(ctx context.Context, from, to, delimiter string)
 				return err
 			}
 		}
+		// A folder renamed into place above others becomes their parent.
+		if err := t.touchMoved(Places(boxes)); err != nil {
+			return err
+		}
 		if err := t.finish(); err != nil {
 			return err
 		}

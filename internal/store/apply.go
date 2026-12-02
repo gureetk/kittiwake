@@ -127,6 +127,10 @@ type applier struct {
 	pool    map[poolKey][]pooled
 	pooledN int
 	added   []addition
+
+	// places holds where clients saw each mailbox before a folder came or
+	// went, which can move the mailboxes below it; nil if none did.
+	places map[string]Place
 }
 
 type poolKey struct {
@@ -174,6 +178,24 @@ func (ap *applier) apply(b *Batch) error {
 			return err
 		}
 	}
+	if ap.places != nil {
+		return ap.touchMoved(ap.places)
+	}
+	return nil
+}
+
+// touchMoved touches every mailbox that clients now see under another
+// parent or by another name than in before.
+func (t *txn) touchMoved(before map[string]Place) error {
+	list, err := t.a.mailboxesIn(t.ctx, t.tx)
+	if err != nil {
+		return err
+	}
+	for id, p := range Places(list) {
+		if old, ok := before[id]; ok && old != p {
+			t.touch(id)
+		}
+	}
 	return nil
 }
 
@@ -199,6 +221,11 @@ func (ap *applier) applyFolders(folders []FolderInfo) error {
 	for _, m := range current {
 		byName[m.Name] = m
 	}
+	reshaped := func() {
+		if ap.places == nil {
+			ap.places = Places(current)
+		}
+	}
 
 	listed := make(map[string]bool, len(folders))
 	for _, f := range folders {
@@ -222,6 +249,7 @@ func (ap *applier) applyFolders(folders []FolderInfo) error {
 			if err := ap.record(TypeMailbox, id, created); err != nil {
 				return err
 			}
+			reshaped()
 			continue
 		}
 		if old.Delimiter != f.Delimiter || old.Role != f.Role || old.Subscribed != f.Subscribed || old.Selectable != f.Selectable {
@@ -246,6 +274,7 @@ func (ap *applier) applyFolders(folders []FolderInfo) error {
 		}
 		ap.removed = append(ap.removed, m.ID)
 		delete(ap.byName, m.Name)
+		reshaped()
 	}
 	return nil
 }
@@ -276,13 +305,13 @@ func (ap *applier) applySync(s *FolderSync) error {
 
 	for _, c := range s.Changed {
 		var (
-			id       string
-			flags    Flags
-			keywords string
+			id, thread string
+			flags      Flags
+			keywords   string
 		)
 		err := ap.tx.QueryRowContext(ap.ctx,
-			"SELECT id, flags, keywords FROM emails WHERE account = ? AND mailbox = ? AND uid = ?",
-			ap.a.key, box, c.UID).Scan(&id, &flags, &keywords)
+			"SELECT id, thread, flags, keywords FROM emails WHERE account = ? AND mailbox = ? AND uid = ?",
+			ap.a.key, box, c.UID).Scan(&id, &thread, &flags, &keywords)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue // not in the index, or pooled above
 		}
@@ -299,6 +328,9 @@ func (ap *applier) applySync(s *FolderSync) error {
 				return err
 			}
 			ap.touch(box)
+			if flags.unread() != c.Flags.unread() {
+				ap.touchThread(thread)
+			}
 		}
 	}
 
@@ -317,7 +349,7 @@ func (ap *applier) applySync(s *FolderSync) error {
 // no real message has, so that new messages can take the places they held.
 func (ap *applier) poolWhere(cond string, args ...any) error {
 	rows, err := ap.tx.QueryContext(ap.ctx,
-		"SELECT id, mailbox, thread, size, message_hash FROM emails WHERE account = ? AND uid > 0 AND "+cond,
+		"SELECT id, mailbox, thread, size, flags, message_hash FROM emails WHERE account = ? AND uid > 0 AND "+cond,
 		append([]any{ap.a.key}, args...)...)
 	if err != nil {
 		return err
@@ -329,11 +361,12 @@ func (ap *applier) poolWhere(cond string, args ...any) error {
 	}
 	for rows.Next() {
 		var (
-			p    pooled
-			size int64
-			hash []byte
+			p     pooled
+			size  int64
+			flags Flags
+			hash  []byte
 		)
-		if err := rows.Scan(&p.id, &p.mailbox, &p.thread, &size, &hash); err != nil {
+		if err := rows.Scan(&p.id, &p.mailbox, &p.thread, &size, &flags, &hash); err != nil {
 			rows.Close()
 			return err
 		}
@@ -342,6 +375,11 @@ func (ap *applier) poolWhere(cond string, args ...any) error {
 			key  poolKey
 			hash bool
 		}{p, poolKey{string(hash), size}, hash != nil})
+		// Whether it is destroyed or turns up elsewhere with other flags
+		// is clear only at the end, so an unread one counts as gone.
+		if flags.unread() {
+			ap.touchThread(p.thread)
+		}
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
@@ -405,6 +443,9 @@ func (ap *applier) place(add addition) error {
 			if err != nil {
 				return err
 			}
+			if e.Flags.unread() {
+				ap.touchThread(p.thread)
+			}
 			return ap.record(TypeEmail, p.id, updated)
 		}
 	}
@@ -441,6 +482,9 @@ func (ap *applier) place(add addition) error {
 	}
 	if err := ap.record(TypeEmail, id, created); err != nil {
 		return err
+	}
+	if e.Flags.unread() {
+		ap.touchThread(thread)
 	}
 	if isNew {
 		return ap.record(TypeThread, thread, created)

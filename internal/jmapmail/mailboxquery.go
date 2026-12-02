@@ -3,7 +3,6 @@ package jmapmail
 import (
 	"context"
 	"encoding/json"
-	"slices"
 	"sort"
 	"strings"
 
@@ -56,6 +55,9 @@ func mailboxQuery(ctx context.Context, c *jmap.Call) (any, error) {
 // mailboxQueryChanges is Mailbox/queryChanges (RFC 8620, 5.6), worked out
 // from the change log as Email/queryChanges is: every mailbox that changed
 // is removed, and those of them in the results now added at their place.
+// With the mailboxes taken as a tree, a change to one can move or drop
+// those under it. Mailboxes are few, so then every mailbox counts as
+// changed when any did.
 func mailboxQueryChanges(ctx context.Context, c *jmap.Call) (any, error) {
 	var args mailboxQueryArgs
 	if err := c.Decode(&args); err != nil {
@@ -82,28 +84,16 @@ func mailboxQueryChanges(ctx context.Context, c *jmap.Call) (any, error) {
 			changed[id] = true
 		}
 	}
-	removed := []string{}
-	for id := range changed {
-		removed = append(removed, id)
-	}
-	slices.Sort(removed)
-	added := []map[string]any{}
-	for i, id := range ids {
-		if changed[id] {
-			added = append(added, map[string]any{"id": id, "index": i})
+	if len(changed) > 0 && (args.FilterAsTree || args.SortAsTree) {
+		boxes, err := src.Index.Mailboxes(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, b := range boxes {
+			changed[b.ID] = true
 		}
 	}
-	if args.MaxChanges != nil && len(removed)+len(added) > *args.MaxChanges {
-		return nil, &jmap.MethodError{Type: "tooManyChanges"}
-	}
-	out := map[string]any{
-		"accountId": args.AccountID, "oldQueryState": args.SinceQueryState, "newQueryState": state,
-		"removed": removed, "added": added,
-	}
-	if args.CalculateTotal {
-		out["total"] = len(ids)
-	}
-	return out, nil
+	return queryChangesAnswer(args.AccountID, args.SinceQueryState, state, ids, changed, args.MaxChanges, args.CalculateTotal)
 }
 
 // queryMailboxes returns the ids of the mailboxes a query matches, in its

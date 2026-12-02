@@ -80,13 +80,13 @@ func (a *Account) Record(ctx context.Context, w *Written) error {
 
 func (ap *applier) writtenFlags(f WrittenFlags) error {
 	var (
-		box      string
-		flags    Flags
-		keywords string
+		box, thread string
+		flags       Flags
+		keywords    string
 	)
 	err := ap.tx.QueryRowContext(ap.ctx,
-		"SELECT mailbox, flags, keywords FROM emails WHERE account = ? AND id = ? AND uid > 0",
-		ap.a.key, f.ID).Scan(&box, &flags, &keywords)
+		"SELECT mailbox, thread, flags, keywords FROM emails WHERE account = ? AND id = ? AND uid > 0",
+		ap.a.key, f.ID).Scan(&box, &thread, &flags, &keywords)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -102,6 +102,9 @@ func (ap *applier) writtenFlags(f WrittenFlags) error {
 		return err
 	}
 	ap.touch(box)
+	if flags.unread() != f.Flags.unread() {
+		ap.touchThread(thread)
+	}
 	return ap.record(TypeEmail, f.ID, updated)
 }
 
@@ -147,6 +150,8 @@ func (ap *applier) writtenMove(m WrittenMove) error {
 		m.Mailbox, m.UID, ap.a.key, m.ID); err != nil {
 		return err
 	}
+	// The thread keeps its messages and their flags, so the counts of no
+	// other mailbox change.
 	ap.touch(from)
 	ap.touch(m.Mailbox)
 	return ap.record(TypeEmail, m.ID, updated)

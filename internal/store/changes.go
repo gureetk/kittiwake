@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -208,6 +210,12 @@ type txn struct {
 	// once, when the write is finished.
 	touched map[string]bool
 
+	// threads that may have gained or lost their last unread message. A
+	// mailbox's unread threads count those with a message in it and an
+	// unread one anywhere, so every mailbox holding one of their messages
+	// counts as touched.
+	threads map[string]bool
+
 	// destroys holds the types an object of which was destroyed in this
 	// write, which are the only ones that can now have too many destroyed
 	// objects in the log.
@@ -216,7 +224,7 @@ type txn struct {
 
 // begin starts a write, reading where the change log stands.
 func (a *Account) begin(ctx context.Context, tx *sql.Tx) (*txn, error) {
-	t := &txn{a: a, ctx: ctx, tx: tx, touched: make(map[string]bool), destroys: make(map[Type]bool)}
+	t := &txn{a: a, ctx: ctx, tx: tx, touched: make(map[string]bool), threads: make(map[string]bool), destroys: make(map[Type]bool)}
 	if err := tx.QueryRowContext(ctx, "SELECT seq FROM accounts WHERE account = ?", a.key).Scan(&t.seq); err != nil {
 		return nil, err
 	}
@@ -249,9 +257,40 @@ func (t *txn) record(typ Type, id string, what change) error {
 // touch notes that a mailbox's contents changed.
 func (t *txn) touch(mailbox string) { t.touched[mailbox] = true }
 
+// touchThread notes that an unread message of a thread came, went, or was
+// read, or that a message of it became unread.
+func (t *txn) touchThread(thread string) { t.threads[thread] = true }
+
+// threadMailboxes lists the mailboxes that hold a message of any of the
+// threads in the JSON list ?2. Left to itself, SQLite reads the account's
+// whole index for counts instead, which holds the mailbox and spares it a
+// sort, but grows with the mailbox.
+const threadMailboxes = `SELECT DISTINCT mailbox FROM emails INDEXED BY emails_by_thread
+WHERE account = ?1 AND thread IN (SELECT value FROM json_each(?2))`
+
 // finish records the touched mailboxes, forgets the oldest destroyed
 // objects if there are too many, and saves the position reached.
 func (t *txn) finish() error {
+	if len(t.threads) > 0 {
+		// One statement for the whole write: a first sync brings in
+		// messages by the hundred, most of them unread.
+		rows, err := t.tx.QueryContext(t.ctx, threadMailboxes, t.a.key, jsonList(slices.Collect(maps.Keys(t.threads))))
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return err
+			}
+			t.touch(id)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+	}
 	for id := range t.touched {
 		var exists bool
 		err := t.tx.QueryRowContext(t.ctx,
