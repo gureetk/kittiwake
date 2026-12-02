@@ -3,6 +3,8 @@ package jmap
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -251,5 +253,170 @@ func TestRequestShapes(t *testing.T) {
 		if status != http.StatusBadRequest || out["type"] != "urn:ietf:params:jmap:error:"+tt.want {
 			t.Errorf("%s: %d %v, want 400 %s", tt.name, status, out, tt.want)
 		}
+	}
+}
+
+// A reference can take in all of an earlier result, and a call can refer
+// to one result as often as it likes, so calls that each take the one
+// before twice over double what they hold. The arguments a call ends up
+// with may be no larger than a request may be.
+func TestReferencesCannotGrowPastTheRequestLimit(t *testing.T) {
+	const limit = 4096
+	f := newFixture(t, "https://mail.example.org", func(s *Server) {
+		s.limits.MaxSizeRequest = limit
+	})
+	ref := `{"resultOf":"c0","name":"Core/echo","path":""}`
+	refs := func(n int) string {
+		var keys []string
+		for i := range n {
+			keys = append(keys, fmt.Sprintf(`"#k%d":%s`, i, ref))
+		}
+		return "{" + strings.Join(keys, ",") + "}"
+	}
+	// c0 is a little over 1000 bytes: three copies fit, four do not. It
+	// is decoded once, whatever refers to it.
+	status, out := f.api(echoes(`{"x":"`+strings.Repeat("a", 1020)+`"}`, refs(3), refs(4), refs(30)))
+	if status != http.StatusOK {
+		t.Fatalf("status %d: %v", status, out)
+	}
+	r := responses(t, out)
+	for i, want := range []string{"", "", "invalidResultReference", "invalidResultReference"} {
+		if got := errorOf(r[i]); got != want {
+			t.Errorf("call %d: %v, want %q", i, r[i][0], want)
+		}
+	}
+	if desc, _ := r[2][1].(map[string]any)["description"].(string); !strings.Contains(desc, fmt.Sprint(limit)) {
+		t.Errorf("the error does not say why: %q", desc)
+	}
+}
+
+// A key may start with "#" written as an escape, and is a reference all
+// the same.
+func TestAnEscapedReferenceIsResolved(t *testing.T) {
+	earlier := []*response{{name: "Core/echo", id: "a", args: json.RawMessage(`{"v":[1,2]}`)}}
+	got, err := resolveReferences(json.RawMessage(`{"\u0023x":{"resultOf":"a","name":"Core/echo","path":"/v"}}`), earlier, 1<<20, new(int64(1<<20)))
+	if err != nil || string(got) != `{"x":[1,2]}` {
+		t.Errorf("got %s, %v", got, err)
+	}
+}
+
+// An argument whose name starts with "#" can be given by reference, and
+// what the reference gives is not taken for a reference in turn.
+func TestAResolvedNameStartingWithHashIsLeftAlone(t *testing.T) {
+	earlier := []*response{{name: "Core/echo", id: "a", args: json.RawMessage(`{"v":1}`)}}
+	args := json.RawMessage(`{"##x":{"resultOf":"a","name":"Core/echo","path":"/v"},"a":1}`)
+	got, err := resolveReferences(args, earlier, 1<<20, new(int64(1<<20)))
+	if err != nil || string(got) != `{"#x":1,"a":1}` {
+		t.Errorf("got %s, %v", got, err)
+	}
+}
+
+// The limit holds for the arguments as a whole, not only for what the
+// references bring.
+func TestResolvedArgumentsAreMeasuredWhole(t *testing.T) {
+	earlier := []*response{{name: "Core/echo", id: "a", args: json.RawMessage(`{"v":"` + strings.Repeat("b", 200) + `"}`)}}
+	args := json.RawMessage(`{"pad":"` + strings.Repeat("a", 4000) + `","#v":{"resultOf":"a","name":"Core/echo","path":"/v"}}`)
+	if _, err := resolveReferences(args, earlier, 4096, new(int64(1<<20))); err == nil {
+		t.Error("arguments over the limit were let through")
+	}
+	if _, err := resolveReferences(args, earlier, 8192, new(int64(1<<20))); err != nil {
+		t.Errorf("arguments under the limit: %v", err)
+	}
+}
+
+// Resolution stops once what it has resolved is over the limit, rather
+// than resolving every reference first: a call can name one large result
+// many thousands of times over. References are resolved in the order of
+// their names, so the one that cannot be is never reached.
+func TestResolutionStopsAtTheLimit(t *testing.T) {
+	earlier := []*response{{name: "Core/echo", id: "a", args: json.RawMessage(`{"v":"` + strings.Repeat("b", 3000) + `"}`)}}
+	var refs []string
+	for i := range 10 {
+		refs = append(refs, fmt.Sprintf(`"#v%d":{"resultOf":"a","name":"Core/echo","path":"/v"}`, i))
+	}
+	refs = append(refs, `"#zz":{"resultOf":"nope","name":"Core/echo","path":"/v"}`)
+	args := json.RawMessage("{" + strings.Join(refs, ",") + "}")
+	_, err := resolveReferences(args, earlier, 4096, new(int64(1<<20)))
+	var me *MethodError
+	if !errors.As(err, &me) || !strings.Contains(me.Description, "4096") {
+		t.Errorf("resolution went on past the limit: %v", err)
+	}
+}
+
+// echoes is a request of Core/echo calls, c0 onwards, each with the given
+// arguments.
+func echoes(args ...string) string {
+	var calls []string
+	for i, a := range args {
+		calls = append(calls, fmt.Sprintf(`["Core/echo",%s,"c%d"]`, a, i))
+	}
+	return `{"using":["urn:ietf:params:jmap:core"],"methodCalls":[` + strings.Join(calls, ",") + `]}`
+}
+
+// errorOf is the type of an error response, or "" for another.
+func errorOf(r []any) string {
+	if r[0] != "error" {
+		return ""
+	}
+	typ, _ := r[1].(map[string]any)["type"].(string)
+	return typ
+}
+
+// Every response of a request is held until its last call is done. Once
+// they come to more than the server allows, the calls left are refused.
+func TestTheAnswersOfARequestAreBounded(t *testing.T) {
+	f := newFixture(t, "https://mail.example.org", func(s *Server) { s.answers = 1000 })
+	big := `{"x":"` + strings.Repeat("a", 600) + `"}`
+	status, out := f.api(echoes(big, big, `{}`, big))
+	if status != http.StatusOK {
+		t.Fatalf("status %d: %v", status, out)
+	}
+	r := responses(t, out)
+	// The second answer passes the limit, and is the last one given.
+	for i, want := range []string{"", "", "requestTooLarge", "requestTooLarge"} {
+		if got := errorOf(r[i]); got != want || r[i][2] != fmt.Sprintf("c%d", i) {
+			t.Errorf("call %d: %v, want %q", i, r[i][0], want)
+		}
+	}
+	if desc, _ := r[2][1].(map[string]any)["description"].(string); !strings.Contains(desc, "1000") {
+		t.Errorf("the error does not say why: %q", desc)
+	}
+}
+
+// A response referred to is decoded and kept for the rest of the request.
+// What one request may have decoded is bounded; a response already decoded
+// costs nothing to refer to again.
+func TestReferencesDecodeSoMuchAndNoMore(t *testing.T) {
+	const limit = 4096
+	f := newFixture(t, "https://mail.example.org", func(s *Server) { s.limits.MaxSizeRequest = limit })
+	ref := func(call, path string) string {
+		return fmt.Sprintf(`{"resultOf":"%s","name":"Core/echo","path":"%s"}`, call, path)
+	}
+	status, out := f.api(echoes(
+		`{"x":"`+strings.Repeat("a", 1500)+`"}`,           // about 1500 bytes
+		`{"#a":`+ref("c0", "")+`,"#b":`+ref("c0", "")+`}`, // decodes c0; about 3000 bytes
+		`{"#a":`+ref("c1", "/a")+`}`,                      // would decode c1 as well
+		`{"#a":`+ref("c0", "/x")+`}`,                      // c0 again
+	))
+	if status != http.StatusOK {
+		t.Fatalf("status %d: %v", status, out)
+	}
+	r := responses(t, out)
+	for i, want := range []string{"", "", "invalidResultReference", ""} {
+		if got := errorOf(r[i]); got != want {
+			t.Errorf("call %d: %v, want %q", i, r[i], want)
+		}
+	}
+}
+
+// Where several references cannot be resolved, the first by name is the
+// one reported, every time.
+func TestTheSameFailingReferenceIsReported(t *testing.T) {
+	earlier := []*response{{name: "Core/echo", id: "a", args: json.RawMessage(`{"v":1}`)}}
+	args := json.RawMessage(`{"#b":{"resultOf":"nope","name":"Core/echo","path":"/v"},"#a":{"resultOf":"a","name":"Core/echo","path":"/w"}}`)
+	_, err := resolveReferences(args, earlier, 1<<20, new(int64(1<<20)))
+	var me *MethodError
+	if !errors.As(err, &me) || !strings.Contains(me.Description, "leads nowhere") {
+		t.Errorf("got %v, want the error of #a", err)
 	}
 }

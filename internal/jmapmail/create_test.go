@@ -187,6 +187,11 @@ func TestCreateRefuses(t *testing.T) {
 		{"a multipart with content", base(map[string]any{"bodyStructure": map[string]any{"type": "multipart/mixed", "partId": "t"}, "bodyValues": values}), "invalidProperties", "bodyStructure"},
 		{"not a type", base(map[string]any{"bodyStructure": map[string]any{"type": "text", "partId": "t"}, "bodyValues": values}), "invalidProperties", "bodyStructure"},
 		{"too deep", base(map[string]any{"bodyStructure": deep, "bodyValues": values}), "invalidProperties", "bodyStructure"},
+		{"a null text part", base(map[string]any{"textBody": []any{nil}}), "invalidProperties", "textBody"},
+		{"a null html part", base(map[string]any{"htmlBody": []any{nil}}), "invalidProperties", "htmlBody"},
+		{"a null attachment", base(map[string]any{"textBody": text, "bodyValues": values, "attachments": []any{nil}}), "invalidProperties", "attachments"},
+		{"a null part in a structure", base(map[string]any{"bodyStructure": map[string]any{"type": "multipart/mixed", "subParts": []any{map[string]any{"partId": "t"}, nil}}, "bodyValues": values}), "invalidProperties", "bodyStructure"},
+		{"a null part in an attachment", base(map[string]any{"attachments": []any{map[string]any{"type": "multipart/mixed", "subParts": []any{nil}}}}), "invalidProperties", "bodyStructure"},
 	}
 	before := f.emailState()
 	for _, tc := range cases {

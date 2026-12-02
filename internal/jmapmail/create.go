@@ -343,6 +343,14 @@ func bodyTree(e *emailCreate, fields map[string]json.RawMessage) (*bodyPart, err
 		}
 		return e.BodyStructure, nil
 	}
+	for _, list := range []struct {
+		name  string
+		parts []*bodyPart
+	}{{"textBody", e.TextBody}, {"htmlBody", e.HTMLBody}, {"attachments", e.Attachments}} {
+		if slices.Contains(list.parts, nil) {
+			return nil, badProperty(list.name, "a body part is an object, not null")
+		}
+	}
 	if len(e.TextBody) > 1 || len(e.HTMLBody) > 1 {
 		return nil, badProperty("textBody", "textBody and htmlBody hold one part each")
 	}
@@ -429,6 +437,9 @@ func (b *builder) part(parent *message.Writer, p *bodyPart) error {
 
 // header sets the fields that describe part p.
 func (b *builder) header(h *message.Header, p *bodyPart) error {
+	if p == nil {
+		return badProperty("bodyStructure", "a body part is an object, not null")
+	}
 	if len(p.Headers) > 0 {
 		return badProperty("bodyStructure", "a part's headers cannot be set; give its properties instead")
 	}

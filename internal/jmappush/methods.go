@@ -234,8 +234,8 @@ func (p *Pusher) create(ctx context.Context, call *jmap.Call, a *jmap.Account, d
 	if err := json.Unmarshal(fields["deviceClientId"], &sub.ClientID); err != nil || sub.ClientID == "" || len(sub.ClientID) > 1000 {
 		return nil, invalid("deviceClientId", "deviceClientId must be a string of 1 to 1000 octets"), nil
 	}
-	if err := json.Unmarshal(fields["url"], &sub.URL); err != nil || sub.URL == "" {
-		return nil, invalid("url", "url must be a string"), nil
+	if err := json.Unmarshal(fields["url"], &sub.URL); err != nil || sub.URL == "" || len(sub.URL) > maxURL {
+		return nil, invalid("url", "url must be a string of 1 to %d octets", maxURL), nil
 	}
 	if err := p.sender.Check(sub.URL); err != nil {
 		return nil, invalid("url", "push messages cannot go to that address: %v", err), nil
@@ -402,6 +402,9 @@ func readTypes(raw json.RawMessage) ([]string, *setError) {
 	var types []string
 	if err := json.Unmarshal(raw, &types); err != nil || types == nil {
 		return nil, invalid("types", "types must be a list of type names or null")
+	}
+	if len(types) > maxTypes || slices.ContainsFunc(types, func(t string) bool { return len(t) > maxTypeName }) {
+		return nil, invalid("types", "types may list at most %d names of at most %d octets each", maxTypes, maxTypeName)
 	}
 	return types, nil
 }

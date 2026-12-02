@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 )
@@ -109,6 +111,14 @@ type request struct {
 	CreatedIDs  map[string]string `json:"createdIds,omitempty"`
 }
 
+// maxAnswers is how many bytes of responses one request may hold. Every
+// response is kept until the last call is done, since a later call may
+// refer to it, and a request may make 32 calls. Once the responses so far
+// come to more, the calls left are refused. It leaves room for an Email/get
+// at its own limits, 32 MiB of body values and 32 MiB of header text, twice
+// over for what JSON adds, and for some calls after it.
+const maxAnswers = 128 << 20
+
 // response is one entry in methodResponses, kept so that later calls can
 // refer to it.
 type response struct {
@@ -182,15 +192,27 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request, u *User) {
 	}
 	responses := []*response{}
 	var names []string
+	var held int64                       // bytes of responses so far
+	decodable := s.limits.MaxSizeRequest // bytes of responses that references may still decode
 	for _, c := range calls {
 		names = append(names, c.name)
-		args, err := resolveReferences(c.args, responses)
-		if err == nil {
-			call := &Call{Name: c.name, ID: c.id, Args: args, User: u, Using: req.Using, created: created}
-			responses = append(responses, s.dispatch(r.Context(), call)...)
+		if held > s.answers {
+			responses = append(responses, errorResponse(c.id, &MethodError{Type: "requestTooLarge",
+				Description: fmt.Sprintf("the calls before this one answered with more than %d bytes; make the rest in another request", s.answers)}))
 			continue
 		}
-		responses = append(responses, errorResponse(c.id, ErrorFor(err)))
+		args, err := resolveReferences(c.args, responses, s.limits.MaxSizeRequest, &decodable)
+		var answered []*response
+		if err == nil {
+			call := &Call{Name: c.name, ID: c.id, Args: args, User: u, Using: req.Using, created: created}
+			answered = s.dispatch(r.Context(), call)
+		} else {
+			answered = []*response{errorResponse(c.id, ErrorFor(err))}
+		}
+		for _, a := range answered {
+			held += int64(len(a.args))
+		}
+		responses = append(responses, answered...)
 	}
 
 	out := map[string]any{
@@ -275,17 +297,35 @@ type resultReference struct {
 }
 
 // resolveReferences replaces every argument written as "#name" with the
-// value its reference points to.
-func resolveReferences(args json.RawMessage, earlier []*response) (json.RawMessage, error) {
-	if !bytes.Contains(args, []byte(`"#`)) {
+// value its reference points to. The arguments that result may be at most
+// limit bytes, as a whole request may: a reference can take in all of an
+// earlier result, so a request of a few calls that each take the one before
+// twice over would otherwise grow without bound.
+//
+// A response referred to is decoded once and the result kept for the rest
+// of the request, at several times the size of its JSON. decodable is how
+// many bytes of JSON the request may still have decoded; a reference that
+// needs more fails.
+func resolveReferences(args json.RawMessage, earlier []*response, limit int64, decodable *int64) (json.RawMessage, error) {
+	// A key that starts with "#" starts with one of these, written plainly
+	// or as an escape.
+	if !bytes.Contains(args, []byte(`"#`)) && !bytes.Contains(args, []byte(`"\u0023`)) {
 		return args, nil
 	}
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(args, &fields); err != nil {
 		return nil, errInvalidArguments("the arguments cannot be read")
 	}
+	tooBig := &MethodError{Type: "invalidResultReference",
+		Description: fmt.Sprintf("with its references resolved, a call's arguments come to more than %d bytes, the most a request may be", limit)}
+	// The names are taken before any is changed, so a resolved name that
+	// itself starts with "#" is not taken for another reference; and in
+	// order, so that where several references would fail, the same one
+	// does each time.
 	changed := false
-	for key, value := range fields {
+	var size int64
+	for _, key := range slices.Sorted(maps.Keys(fields)) {
+		value := fields[key]
 		if !strings.HasPrefix(key, "#") {
 			continue
 		}
@@ -308,6 +348,10 @@ func resolveReferences(args json.RawMessage, earlier []*response) (json.RawMessa
 			return nil, &MethodError{Type: "invalidResultReference", Description: fmt.Sprintf("no earlier %s response with call id %q", ref.Name, ref.ResultOf)}
 		}
 		if target.decoded == nil {
+			if *decodable -= int64(len(target.args)); *decodable < 0 {
+				return nil, &MethodError{Type: "invalidResultReference",
+					Description: "the results this request refers to come to more than it may hold at once; refer to fewer, or to smaller ones"}
+			}
 			dec := json.NewDecoder(bytes.NewReader(target.args))
 			dec.UseNumber()
 			if err := dec.Decode(&target.decoded); err != nil {
@@ -322,6 +366,11 @@ func resolveReferences(args json.RawMessage, earlier []*response) (json.RawMessa
 		if err != nil {
 			return nil, errServerFail
 		}
+		// Every resolved value ends up whole in the arguments, so once
+		// they come to more than the limit there is no need to go on.
+		if size += int64(len(encoded)); size > limit {
+			return nil, tooBig
+		}
 		delete(fields, key)
 		fields[name] = encoded
 		changed = true
@@ -329,5 +378,12 @@ func resolveReferences(args json.RawMessage, earlier []*response) (json.RawMessa
 	if !changed {
 		return args, nil
 	}
-	return json.Marshal(fields)
+	out, err := json.Marshal(fields)
+	if err != nil {
+		return nil, errServerFail
+	}
+	if int64(len(out)) > limit {
+		return nil, tooBig
+	}
+	return out, nil
 }

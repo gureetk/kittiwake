@@ -48,7 +48,7 @@ type Store struct {
 
 	// tombstones is how many destroyed objects of each type the change log
 	// remembers, and uploadLimit how many bytes of uploads an account may
-	// have. Tests lower them.
+	// have, counted as MaxUploads is. Tests lower them.
 	tombstones  int
 	uploadLimit int64
 

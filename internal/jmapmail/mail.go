@@ -11,7 +11,6 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"slices"
 	"sync"
 
 	"github.com/gureetk/kittiwake/internal/imapread"
@@ -182,16 +181,25 @@ func properties(asked *[]string, known []string, isKnown func(string) bool, alwa
 	if asked == nil {
 		return known, nil
 	}
+	// Sets, not lists, to look in: a client may ask for any number of
+	// header properties.
 	props := []string{}
+	seen := make(map[string]bool, len(*asked)+1)
 	if always != "" {
 		props = append(props, always)
+		seen[always] = true
+	}
+	isKnownName := make(map[string]bool, len(known))
+	for _, k := range known {
+		isKnownName[k] = true
 	}
 	for _, p := range *asked {
-		if !slices.Contains(known, p) && (isKnown == nil || !isKnown(p)) {
+		if !isKnownName[p] && (isKnown == nil || !isKnown(p)) {
 			return nil, &jmap.MethodError{Type: "invalidArguments", Description: "unknown property " + p}
 		}
-		if !slices.Contains(props, p) {
+		if !seen[p] {
 			props = append(props, p)
+			seen[p] = true
 		}
 	}
 	return props, nil

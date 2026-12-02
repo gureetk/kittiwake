@@ -55,6 +55,21 @@ const (
 	// sent. Past that, a new subscription gets none, and the client tries
 	// again as it does when one goes missing.
 	queuedVerifications = 64
+
+	// verifiers is how many verification messages are sent at a time. A
+	// message to a push server that is slow to answer, or not there, can
+	// be tried for minutes; the rest wait in the queue for their turn.
+	verifiers = 4
+
+	// maxURL is how long a subscription's address may be. Push servers'
+	// addresses are a few hundred octets.
+	maxURL = 4096
+
+	// maxTypes and maxTypeName bound the types a subscription may list.
+	// There are six it can hear of; names it cannot are kept, but only so
+	// many.
+	maxTypes    = 32
+	maxTypeName = 100
 )
 
 // Options configures a Pusher.
@@ -244,6 +259,19 @@ func (p *Pusher) Run(ctx context.Context) error {
 		})
 	}
 
+	for range verifiers {
+		wg.Go(func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case v := <-p.verifications:
+					p.verify(ctx, v)
+				}
+			}
+		})
+	}
+
 	done := make(chan sent)
 	round := func(a *jmap.Account) { p.round(ctx, a, done, &wg) }
 
@@ -280,8 +308,6 @@ func (p *Pusher) Run(ctx context.Context) error {
 			if s.err == nil {
 				round(s.account)
 			}
-		case v := <-p.verifications:
-			wg.Go(func() { p.verify(ctx, v) })
 		case <-prune.C:
 			p.prune(ctx)
 		}

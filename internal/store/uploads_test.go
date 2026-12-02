@@ -71,3 +71,20 @@ func TestFindMessage(t *testing.T) {
 		}
 	}
 }
+
+// An upload counts against what an account may keep with a fixed amount
+// on top of its data, so that uploads of nothing run out as well.
+func TestEmptyUploadsCount(t *testing.T) {
+	ctx := context.Background()
+	st, a := open(t)
+	st.uploadLimit = 2*uploadCost + 100
+	if _, err := a.AddUpload(ctx, "text/plain", make([]byte, 100)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.AddUpload(ctx, "text/plain", nil); err != nil {
+		t.Fatalf("an empty upload within the limit: %v", err)
+	}
+	if _, err := a.AddUpload(ctx, "text/plain", nil); !errors.Is(err, ErrUploadsFull) {
+		t.Errorf("an empty upload past the limit: %v", err)
+	}
+}

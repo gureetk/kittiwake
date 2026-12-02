@@ -91,6 +91,13 @@ func TestMarking(t *testing.T) {
 	if !ok || len(got) > maxSnippet || !utf8.ValidString(got) || !strings.Contains(got, "<mark>針</mark>") {
 		t.Errorf("wide %q (%d octets)", got, len(got))
 	}
+	// A match long enough that it and the usual text before it do not fit
+	// together is shown, with less before it.
+	term := strings.Repeat("z", maxSnippet-len("<mark></mark>")-snippetLead/2)
+	got, ok = excerpt(strings.Repeat("word ", 40)+term+" and after", []string{term})
+	if !ok || len(got) > maxSnippet || !strings.Contains(got, "<mark>"+term+"</mark>") {
+		t.Errorf("a long match: %q (%d octets)", got, len(got))
+	}
 	if _, ok := excerpt("short", []string{strings.Repeat("x", 300)}); ok {
 		t.Error("a term longer than a preview")
 	}
