@@ -17,6 +17,7 @@ import (
 	gomail "github.com/emersion/go-message/mail"
 
 	"github.com/gureetk/kittiwake/internal/imapread"
+	"github.com/gureetk/kittiwake/internal/jmap"
 	"github.com/gureetk/kittiwake/internal/store"
 )
 
@@ -93,40 +94,40 @@ func badProperty(property, format string, args ...any) error {
 }
 
 // createEmail builds one message and adds it to its folder.
-func createEmail(ctx context.Context, src *Source, boxes map[string]store.Mailbox, raw json.RawMessage, maxSize int64) (map[string]any, *setError, error) {
+func createEmail(ctx context.Context, src *Source, boxes map[string]store.Mailbox, raw json.RawMessage, maxSize int64) (map[string]any, *jmap.SetError, error) {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
-		return nil, &setError{Type: "invalidProperties", Description: "an Email is an object"}, nil
+		return nil, &jmap.SetError{Type: "invalidProperties", Description: "an Email is an object"}, nil
 	}
 	var custom []string
 	for name := range fields {
 		if strings.HasPrefix(name, "header:") {
 			custom = append(custom, name)
 		} else if !slices.Contains(createProps, name) {
-			return nil, invalidProperty(name, "%s cannot be set when creating a message", name), nil
+			return nil, jmap.InvalidProperty(name, "%s cannot be set when creating a message", name), nil
 		}
 	}
 	slices.Sort(custom)
 	var e emailCreate
 	if err := json.Unmarshal(raw, &e); err != nil {
-		return nil, &setError{Type: "invalidProperties", Description: "a property has the wrong type"}, nil
+		return nil, &jmap.SetError{Type: "invalidProperties", Description: "a property has the wrong type"}, nil
 	}
 
 	if len(e.MailboxIDs) != 1 {
-		return nil, invalidProperty("mailboxIds", "a message is created in exactly one mailbox here"), nil
+		return nil, jmap.InvalidProperty("mailboxIds", "a message is created in exactly one mailbox here"), nil
 	}
 	var box store.Mailbox
 	for id, on := range e.MailboxIDs {
 		b, ok := boxes[id]
 		if !on || !ok || !b.Selectable {
-			return nil, invalidProperty("mailboxIds", "there is no mailbox %q to put a message in", id), nil
+			return nil, jmap.InvalidProperty("mailboxIds", "there is no mailbox %q to put a message in", id), nil
 		}
 		box = b
 	}
 	kw := map[string]bool{}
 	for k, on := range e.Keywords {
-		if !on || !validKeyword(k) {
-			return nil, invalidProperty("keywords", "%q is not a valid keyword", k), nil
+		if !on || !store.ValidKeyword(k) {
+			return nil, jmap.InvalidProperty("keywords", "%q is not a valid keyword", k), nil
 		}
 		kw[strings.ToLower(k)] = true
 	}
@@ -134,7 +135,7 @@ func createEmail(ctx context.Context, src *Source, boxes map[string]store.Mailbo
 	if e.ReceivedAt != nil {
 		t, err := time.Parse(time.RFC3339, *e.ReceivedAt)
 		if err != nil {
-			return nil, invalidProperty("receivedAt", "receivedAt must be a UTCDate"), nil
+			return nil, jmap.InvalidProperty("receivedAt", "receivedAt must be a UTCDate"), nil
 		}
 		received = t.UTC()
 	}
@@ -142,13 +143,13 @@ func createEmail(ctx context.Context, src *Source, boxes map[string]store.Mailbo
 	data, messageID, err := buildMessage(ctx, src, &e, fields, custom, maxSize)
 	var be *buildError
 	if errors.As(err, &be) {
-		return nil, invalidProperty(be.property, "%s", be.description), nil
+		return nil, jmap.InvalidProperty(be.property, "%s", be.description), nil
 	}
 	if errors.Is(err, errNoBlob) {
-		return nil, &setError{Type: "blobNotFound", Description: "a part's blobId names no blob"}, nil
+		return nil, &jmap.SetError{Type: "blobNotFound", Description: "a part's blobId names no blob"}, nil
 	}
 	if errors.Is(err, errTooLarge) {
-		return nil, &setError{Type: "tooLarge", Description: fmt.Sprintf("the message would be more than the %d bytes allowed", maxSize)}, nil
+		return nil, &jmap.SetError{Type: "tooLarge", Description: fmt.Sprintf("the message would be more than the %d bytes allowed", maxSize)}, nil
 	}
 	if err != nil {
 		return nil, nil, err
@@ -569,7 +570,7 @@ const emptyPart = "\x00empty"
 
 // addMessage appends a message to a folder, syncs the folder, and returns
 // the new message as Email/import and Email/set report it.
-func addMessage(ctx context.Context, src *Source, box store.Mailbox, kw map[string]bool, received time.Time, data []byte, messageID string) (map[string]any, *setError, error) {
+func addMessage(ctx context.Context, src *Source, box store.Mailbox, kw map[string]bool, received time.Time, data []byte, messageID string) (map[string]any, *jmap.SetError, error) {
 	flags := make([]string, 0, len(kw))
 	for k := range kw {
 		flags = append(flags, imapFlag(k))
@@ -580,7 +581,7 @@ func addMessage(ctx context.Context, src *Source, box store.Mailbox, kw map[stri
 		if src.Changed != nil {
 			src.Changed(box.Name)
 		}
-		return nil, invalidProperty("mailboxIds", "the mailbox is no longer on the mail server"), nil
+		return nil, jmap.InvalidProperty("mailboxIds", "the mailbox is no longer on the mail server"), nil
 	}
 	if serr := refused(err, "take the message"); serr != nil {
 		return nil, serr, nil
@@ -619,7 +620,7 @@ func addMessage(ctx context.Context, src *Source, box store.Mailbox, kw map[stri
 	if id == "" {
 		// Added, but where is unknown: the server gave no UID and the
 		// message has no Message-ID to find it by. It shows up as new.
-		return nil, &setError{Type: "serverFail", Description: "the message was added, but the server did not say where; it will show up as a new message"}, nil
+		return nil, &jmap.SetError{Type: "serverFail", Description: "the message was added, but the server did not say where; it will show up as a new message"}, nil
 	}
 	got, _, err := src.Index.Emails(ctx, []string{id})
 	if err != nil || len(got) != 1 {

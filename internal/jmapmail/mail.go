@@ -27,7 +27,7 @@ type Source struct {
 	Index  *store.Account
 	Reader *imapread.Reader
 
-	// Writer changes the mailbox. Without it the account is read-only.
+	// Writer changes the mailbox.
 	Writer *imapread.Writer
 
 	// Changed is called with a folder that has changed on the server in

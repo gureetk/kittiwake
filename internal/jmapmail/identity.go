@@ -143,9 +143,6 @@ func identitySet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (any, er
 	if err != nil {
 		return nil, err
 	}
-	if src.Writer == nil {
-		return nil, readOnly
-	}
 	if len(args.Create)+len(args.Update)+len(args.Destroy) > limits.MaxObjectsInSet {
 		return nil, &jmap.MethodError{Type: "requestTooLarge"}
 	}
@@ -158,7 +155,7 @@ func identitySet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (any, er
 	}
 
 	created := map[string]any{}
-	notCreated := map[string]*setError{}
+	notCreated := map[string]*jmap.SetError{}
 	for _, cid := range slices.Sorted(maps.Keys(args.Create)) {
 		id, serr := identityFromCreate(src, args.Create[cid])
 		if serr != nil {
@@ -167,7 +164,7 @@ func identitySet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (any, er
 		}
 		newID, err := src.Index.AddIdentity(ctx, id)
 		if errors.Is(err, store.ErrTooManyIdentities) {
-			notCreated[cid] = &setError{Type: "overQuota", Description: "the account has as many identities as it may"}
+			notCreated[cid] = &jmap.SetError{Type: "overQuota", Description: "the account has as many identities as it may"}
 			continue
 		}
 		if err != nil {
@@ -194,7 +191,7 @@ func identitySet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (any, er
 	}
 
 	updated := map[string]any{}
-	notUpdated := map[string]*setError{}
+	notUpdated := map[string]*jmap.SetError{}
 	for _, raw := range slices.Sorted(maps.Keys(args.Update)) {
 		id, ok := find(raw)
 		if !ok {
@@ -215,7 +212,7 @@ func identitySet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (any, er
 	}
 
 	destroyed := []string{}
-	notDestroyed := map[string]*setError{}
+	notDestroyed := map[string]*jmap.SetError{}
 	for _, raw := range args.Destroy {
 		id, ok := find(raw)
 		switch {
@@ -223,7 +220,7 @@ func identitySet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (any, er
 			notDestroyed[raw] = errNotFound
 			continue
 		case id.Configured:
-			notDestroyed[raw] = &setError{Type: "forbidden", Description: "the configuration names this identity; it goes when the configuration no longer does"}
+			notDestroyed[raw] = &jmap.SetError{Type: "forbidden", Description: "the configuration names this identity; it goes when the configuration no longer does"}
 			continue
 		}
 		if err := src.Index.RemoveIdentity(ctx, id.ID); errors.Is(err, store.ErrNoIdentity) {
@@ -243,34 +240,34 @@ func identitySet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (any, er
 		"accountId":    args.AccountID,
 		"oldState":     oldState,
 		"newState":     newState,
-		"created":      nullIfEmpty(created),
-		"updated":      nullIfEmpty(updated),
-		"destroyed":    nullIfEmptyList(destroyed),
-		"notCreated":   nullIfEmpty(notCreated),
-		"notUpdated":   nullIfEmpty(notUpdated),
-		"notDestroyed": nullIfEmpty(notDestroyed),
+		"created":      jmap.NullIfEmpty(created),
+		"updated":      jmap.NullIfEmpty(updated),
+		"destroyed":    jmap.NullIfEmptyList(destroyed),
+		"notCreated":   jmap.NullIfEmpty(notCreated),
+		"notUpdated":   jmap.NullIfEmpty(notUpdated),
+		"notDestroyed": jmap.NullIfEmpty(notDestroyed),
 	}, nil
 }
 
 // identityFromCreate reads a new identity's properties.
-func identityFromCreate(src *Source, raw json.RawMessage) (store.Identity, *setError) {
+func identityFromCreate(src *Source, raw json.RawMessage) (store.Identity, *jmap.SetError) {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
-		return store.Identity{}, &setError{Type: "invalidProperties", Description: "an Identity is an object"}
+		return store.Identity{}, &jmap.SetError{Type: "invalidProperties", Description: "an Identity is an object"}
 	}
 	var id store.Identity
 	emailRaw, ok := fields["email"]
 	if !ok {
-		return id, invalidProperty("email", "email is required")
+		return id, jmap.InvalidProperty("email", "email is required")
 	}
 	if err := json.Unmarshal(emailRaw, &id.Email); err != nil || !validEmail(id.Email) {
-		return id, invalidProperty("email", "email must be an address")
+		return id, jmap.InvalidProperty("email", "email must be an address")
 	}
 	for _, prop := range slices.Sorted(maps.Keys(fields)) {
 		switch prop {
 		case "email":
 		case "id", "mayDelete":
-			return id, invalidProperty(prop, "%s is set by the server", prop)
+			return id, jmap.InvalidProperty(prop, "%s is set by the server", prop)
 		default:
 			if serr := setIdentityProperty(&id, prop, fields[prop]); serr != nil {
 				return id, serr
@@ -278,24 +275,24 @@ func identityFromCreate(src *Source, raw json.RawMessage) (store.Identity, *setE
 		}
 	}
 	if !MayUse(src.Addresses, id.Email) {
-		return id, &setError{Type: "forbiddenFrom", Description: "the configuration does not allow sending from this address"}
+		return id, &jmap.SetError{Type: "forbiddenFrom", Description: "the configuration does not allow sending from this address"}
 	}
 	return id, nil
 }
 
 // patchIdentity applies an update to an identity.
-func patchIdentity(id *store.Identity, patch map[string]json.RawMessage) *setError {
+func patchIdentity(id *store.Identity, patch map[string]json.RawMessage) *jmap.SetError {
 	for _, prop := range slices.Sorted(maps.Keys(patch)) {
 		value := patch[prop]
 		switch prop {
 		case "id", "email", "mayDelete":
 			current, _ := json.Marshal(identityObject(*id)[prop])
 			if !jsonEqual(current, value) {
-				return invalidProperty(prop, "%s cannot be changed", prop)
+				return jmap.InvalidProperty(prop, "%s cannot be changed", prop)
 			}
 		default:
 			if strings.Contains(prop, "/") {
-				return &setError{Type: "invalidPatch", Description: "an Identity has no properties to patch inside"}
+				return &jmap.SetError{Type: "invalidPatch", Description: "an Identity has no properties to patch inside"}
 			}
 			if serr := setIdentityProperty(id, prop, value); serr != nil {
 				return serr
@@ -306,21 +303,21 @@ func patchIdentity(id *store.Identity, patch map[string]json.RawMessage) *setErr
 }
 
 // setIdentityProperty sets one of the properties a client may set.
-func setIdentityProperty(id *store.Identity, prop string, raw json.RawMessage) *setError {
-	str := func(max int, check func(string) bool) (string, *setError) {
+func setIdentityProperty(id *store.Identity, prop string, raw json.RawMessage) *jmap.SetError {
+	str := func(max int, check func(string) bool) (string, *jmap.SetError) {
 		var s string
 		if json.Unmarshal(raw, &s) != nil {
-			return "", invalidProperty(prop, "%s must be a string", prop)
+			return "", jmap.InvalidProperty(prop, "%s must be a string", prop)
 		}
 		if len(s) > max {
-			return "", invalidProperty(prop, "%s may be at most %d bytes", prop, max)
+			return "", jmap.InvalidProperty(prop, "%s may be at most %d bytes", prop, max)
 		}
 		if check != nil && !check(s) {
-			return "", invalidProperty(prop, "%s may not hold line breaks or other controls", prop)
+			return "", jmap.InvalidProperty(prop, "%s may not hold line breaks or other controls", prop)
 		}
 		return s, nil
 	}
-	var serr *setError
+	var serr *jmap.SetError
 	switch prop {
 	case "name":
 		id.Name, serr = str(maxIdentityName, oneLine)
@@ -333,14 +330,14 @@ func setIdentityProperty(id *store.Identity, prop string, raw json.RawMessage) *
 	case "bcc":
 		id.Bcc, serr = addressList(prop, raw)
 	default:
-		return invalidProperty(prop, "an Identity has no property %s", prop)
+		return jmap.InvalidProperty(prop, "an Identity has no property %s", prop)
 	}
 	return serr
 }
 
 // addressList reads an EmailAddress[]|null.
-func addressList(prop string, raw json.RawMessage) ([]store.EmailAddress, *setError) {
-	if isNull(raw) {
+func addressList(prop string, raw json.RawMessage) ([]store.EmailAddress, *jmap.SetError) {
+	if jmap.IsNull(raw) {
 		return nil, nil
 	}
 	var list []struct {
@@ -348,18 +345,18 @@ func addressList(prop string, raw json.RawMessage) ([]store.EmailAddress, *setEr
 		Email *string `json:"email"`
 	}
 	if json.Unmarshal(raw, &list) != nil || list == nil {
-		return nil, invalidProperty(prop, "%s must be a list of addresses or null", prop)
+		return nil, jmap.InvalidProperty(prop, "%s must be a list of addresses or null", prop)
 	}
 	if len(list) > maxIdentityAddresses {
-		return nil, invalidProperty(prop, "%s may hold at most %d addresses", prop, maxIdentityAddresses)
+		return nil, jmap.InvalidProperty(prop, "%s may hold at most %d addresses", prop, maxIdentityAddresses)
 	}
 	out := make([]store.EmailAddress, len(list))
 	for i, a := range list {
 		if a.Email == nil || !validEmail(*a.Email) {
-			return nil, invalidProperty(prop, "%s holds something that is not an address", prop)
+			return nil, jmap.InvalidProperty(prop, "%s holds something that is not an address", prop)
 		}
 		if a.Name != nil && (len(*a.Name) > maxIdentityName || !oneLine(*a.Name)) {
-			return nil, invalidProperty(prop, "a name in %s may not hold line breaks or other controls", prop)
+			return nil, jmap.InvalidProperty(prop, "a name in %s may not hold line breaks or other controls", prop)
 		}
 		out[i] = store.EmailAddress{Name: a.Name, Email: *a.Email}
 	}

@@ -163,14 +163,6 @@ func TestIdentitySet(t *testing.T) {
 	}
 }
 
-func TestIdentitySetReadOnly(t *testing.T) {
-	f := newFixture(t)
-	name, out := f.call("Identity/set", map[string]any{"create": map[string]any{"a": map[string]any{"email": "a@example.net"}}})
-	if name != "error" || out["type"] != "accountReadOnly" {
-		t.Errorf("%s %v", name, out)
-	}
-}
-
 func hasKey(m map[string]any, k string) bool {
 	_, ok := m[k]
 	return ok

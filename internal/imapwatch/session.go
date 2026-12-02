@@ -16,6 +16,7 @@ import (
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
 
+	"github.com/gureetk/kittiwake/internal/charset"
 	"github.com/gureetk/kittiwake/internal/imapconn"
 )
 
@@ -62,7 +63,10 @@ func (w *Watcher) session(ctx context.Context) (uptime time.Duration, err error)
 			Expunge: s.onExpunge,
 			Fetch:   s.onFetch,
 		},
-		WordDecoder: &mime.WordDecoder{CharsetReader: charsetReader},
+		// A character set that is not known is reported as unsupported.
+		// The text is then left encoded, which readable turns into
+		// "nothing known", so that nobody is shown a line of gibberish.
+		WordDecoder: &mime.WordDecoder{CharsetReader: charset.Reader},
 		TLSConfig:   w.opts.TLSConfig,
 	})
 	if err != nil {

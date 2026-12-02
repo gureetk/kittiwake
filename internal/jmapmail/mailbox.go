@@ -38,7 +38,7 @@ func mailboxGet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (any, err
 		return nil, err
 	}
 
-	all := mailboxObjects(boxes, counts, src.Writer != nil, src.Sender != nil)
+	all := mailboxObjects(boxes, counts, src.Sender != nil)
 	list, notFound := getList(args.IDs, props, boxes, func(b store.Mailbox) map[string]any { return all[b.ID] })
 	return map[string]any{"accountId": args.AccountID, "state": state, "list": list, "notFound": notFound}, nil
 }
@@ -46,10 +46,10 @@ func mailboxGet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (any, err
 // mailboxObjects makes the JMAP Mailbox objects, by id, each named and
 // placed under its parent as store.Places says.
 //
-// With writable, the messages in a mailbox that holds mail can be marked,
-// moved and deleted, and folders other than the inbox renamed and deleted.
-// With sending, the messages in it can be sent.
-func mailboxObjects(boxes []store.Mailbox, counts map[string]store.Counts, writable, sending bool) map[string]map[string]any {
+// The messages in a mailbox that holds mail can be marked, moved and
+// deleted, and folders other than the inbox renamed and deleted. With
+// sending, the messages in it can be sent.
+func mailboxObjects(boxes []store.Mailbox, counts map[string]store.Counts, sending bool) map[string]map[string]any {
 	places := store.Places(boxes)
 	out := make(map[string]map[string]any, len(boxes))
 	for _, b := range boxes {
@@ -66,8 +66,6 @@ func mailboxObjects(boxes []store.Mailbox, counts map[string]store.Counts, writa
 			order = o
 		}
 		n := counts[b.ID]
-		items := writable && b.Selectable
-		folder := writable && b.Role != "inbox"
 		submit := sending && b.Selectable
 		out[b.ID] = map[string]any{
 			"id":            b.ID,
@@ -81,13 +79,13 @@ func mailboxObjects(boxes []store.Mailbox, counts map[string]store.Counts, writa
 			"unreadThreads": n.UnreadThreads,
 			"myRights": map[string]bool{
 				"mayReadItems":   b.Selectable,
-				"mayAddItems":    items,
-				"mayRemoveItems": items,
-				"maySetSeen":     items,
-				"maySetKeywords": items,
-				"mayCreateChild": writable,
-				"mayRename":      folder,
-				"mayDelete":      folder,
+				"mayAddItems":    b.Selectable,
+				"mayRemoveItems": b.Selectable,
+				"maySetSeen":     b.Selectable,
+				"maySetKeywords": b.Selectable,
+				"mayCreateChild": true,
+				"mayRename":      b.Role != "inbox",
+				"mayDelete":      b.Role != "inbox",
 				"maySubmit":      submit,
 			},
 			"isSubscribed": b.Subscribed,

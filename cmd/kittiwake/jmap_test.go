@@ -26,7 +26,6 @@ import (
 	"github.com/gureetk/kittiwake/internal/imaptest"
 	"github.com/gureetk/kittiwake/internal/pushtest"
 	"github.com/gureetk/kittiwake/internal/smtptest"
-	"github.com/gureetk/kittiwake/internal/webpush"
 )
 
 // jmapConfig writes a configuration with JMAP mode for one account. extra
@@ -422,7 +421,7 @@ func TestJMAPPush(t *testing.T) {
 		if got.Header.Get("Content-Encoding") != "aes128gcm" || got.Header.Get("TTL") == "" {
 			t.Errorf("push message %d headers %v", n, got.Header)
 		}
-		plain, err := webpush.Decrypt(device, auth, []byte(got.Body))
+		plain, err := pushtest.Decrypt(device, auth, []byte(got.Body))
 		if err != nil {
 			t.Fatalf("push message %d: %v", n, err)
 		}

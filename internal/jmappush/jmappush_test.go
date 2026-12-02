@@ -23,7 +23,6 @@ import (
 	"github.com/gureetk/kittiwake/internal/push"
 	"github.com/gureetk/kittiwake/internal/pushtest"
 	"github.com/gureetk/kittiwake/internal/store"
-	"github.com/gureetk/kittiwake/internal/webpush"
 )
 
 const username = "user@example.org"
@@ -209,7 +208,7 @@ func (c *client) read(t *testing.T, r pushtest.Request) map[string]any {
 			t.Fatalf("an encrypted message has Content-Encoding %q", r.Header.Get("Content-Encoding"))
 		}
 		var err error
-		if body, err = webpush.Decrypt(c.private, c.auth, body); err != nil {
+		if body, err = pushtest.Decrypt(c.private, c.auth, body); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -272,7 +271,7 @@ func (f *fixture) verify(device string, c *client, id string) {
 	deadline := time.Now().Add(15 * time.Second)
 	for code == nil {
 		for _, r := range f.endpoint.Requests() {
-			plain, err := webpush.Decrypt(c.private, c.auth, []byte(r.Body))
+			plain, err := pushtest.Decrypt(c.private, c.auth, []byte(r.Body))
 			var msg map[string]any
 			if err == nil && json.Unmarshal(plain, &msg) == nil &&
 				msg["@type"] == "PushVerification" && msg["pushSubscriptionId"] == id {

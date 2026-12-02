@@ -110,7 +110,7 @@ func searchSnippetGet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (an
 	if g.stale && src.Stale != nil {
 		src.Stale()
 	}
-	return map[string]any{"accountId": args.AccountID, "list": list, "notFound": nullIfEmptyList(notFound)}, nil
+	return map[string]any{"accountId": args.AccountID, "list": list, "notFound": jmap.NullIfEmptyList(notFound)}, nil
 }
 
 // snippetTerms are what a filter searches for, in the subject and in the

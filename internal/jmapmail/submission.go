@@ -265,9 +265,6 @@ func emailSubmissionSet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (
 	if err != nil {
 		return nil, err
 	}
-	if src.Writer == nil {
-		return nil, readOnly
-	}
 	if len(args.Create)+len(args.Update)+len(args.Destroy) > limits.MaxObjectsInSet {
 		return nil, &jmap.MethodError{Type: "requestTooLarge"}
 	}
@@ -309,7 +306,7 @@ func emailSubmissionSet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (
 	succeeded := map[string]string{}
 
 	created := map[string]any{}
-	notCreated := map[string]*setError{}
+	notCreated := map[string]*jmap.SetError{}
 	sent := false // a message has gone out in this call
 	for _, cid := range slices.Sorted(maps.Keys(args.Create)) {
 		sub, serr, err := createSubmission(ctx, c, src, limits, args.Create[cid])
@@ -318,7 +315,7 @@ func emailSubmissionSet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (
 		}
 		if err != nil {
 			src.log().Warn("a message could not be sent", "error", err)
-			serr = &setError{Type: "forbiddenToSend", Description: "the mail server could not be reached; try again later"}
+			serr = &jmap.SetError{Type: "forbiddenToSend", Description: "the mail server could not be reached; try again later"}
 		}
 		if serr != nil {
 			notCreated[cid] = serr
@@ -345,7 +342,7 @@ func emailSubmissionSet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (
 	}
 
 	updated := map[string]any{}
-	notUpdated := map[string]*setError{}
+	notUpdated := map[string]*jmap.SetError{}
 	for _, raw := range slices.Sorted(maps.Keys(args.Update)) {
 		sub, ok := find(raw)
 		if !ok {
@@ -361,7 +358,7 @@ func emailSubmissionSet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (
 	}
 
 	destroyed := []string{}
-	notDestroyed := map[string]*setError{}
+	notDestroyed := map[string]*jmap.SetError{}
 	for _, raw := range args.Destroy {
 		sub, ok := find(raw)
 		if !ok {
@@ -377,7 +374,7 @@ func emailSubmissionSet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (
 			return nil, err
 		case err != nil:
 			src.log().Warn("a submission could not be forgotten", "submission", sub.ID, "error", err)
-			notDestroyed[raw] = &setError{Type: "serverFail", Description: "the submission could not be removed"}
+			notDestroyed[raw] = &jmap.SetError{Type: "serverFail", Description: "the submission could not be removed"}
 			continue
 		}
 		destroyed = append(destroyed, sub.ID)
@@ -429,47 +426,47 @@ func emailSubmissionSet(ctx context.Context, c *jmap.Call, limits jmap.Limits) (
 		"accountId":    args.AccountID,
 		"oldState":     oldState,
 		"newState":     newState,
-		"created":      nullIfEmpty(created),
-		"updated":      nullIfEmpty(updated),
-		"destroyed":    nullIfEmptyList(destroyed),
-		"notCreated":   nullIfEmpty(notCreated),
-		"notUpdated":   nullIfEmpty(notUpdated),
-		"notDestroyed": nullIfEmpty(notDestroyed),
+		"created":      jmap.NullIfEmpty(created),
+		"updated":      jmap.NullIfEmpty(updated),
+		"destroyed":    jmap.NullIfEmptyList(destroyed),
+		"notCreated":   jmap.NullIfEmpty(notCreated),
+		"notUpdated":   jmap.NullIfEmpty(notUpdated),
+		"notDestroyed": jmap.NullIfEmpty(notDestroyed),
 	}, nil
 }
 
 // checkSubmissionPatch checks an update to a submission. Nothing about one
 // can change: undoStatus may be set to what it is, and cancelling is
 // refused because the message has gone.
-func checkSubmissionPatch(sub store.Submission, patch map[string]json.RawMessage) *setError {
+func checkSubmissionPatch(sub store.Submission, patch map[string]json.RawMessage) *jmap.SetError {
 	obj := submissionObject(sub)
 	for _, prop := range slices.Sorted(maps.Keys(patch)) {
 		value := patch[prop]
 		if prop == "undoStatus" {
 			var status string
 			if json.Unmarshal(value, &status) == nil && status == "canceled" {
-				return &setError{Type: "cannotUnsend", Description: "the message was handed to the mail server when it was submitted"}
+				return &jmap.SetError{Type: "cannotUnsend", Description: "the message was handed to the mail server when it was submitted"}
 			}
 		}
 		current, known := obj[prop]
 		if !known {
-			return invalidProperty(prop, "an EmailSubmission has no property %s", prop)
+			return jmap.InvalidProperty(prop, "an EmailSubmission has no property %s", prop)
 		}
 		now, _ := json.Marshal(current)
 		if !jsonEqual(now, value) {
-			return invalidProperty(prop, "%s cannot be changed", prop)
+			return jmap.InvalidProperty(prop, "%s cannot be changed", prop)
 		}
 	}
 	return nil
 }
 
 // createSubmission sends one message and records that it was sent. A
-// refusal of the client's request is a *setError; anything else that
+// refusal of the client's request is a *jmap.SetError; anything else that
 // stops it is an error.
-func createSubmission(ctx context.Context, c *jmap.Call, src *Source, limits jmap.Limits, raw json.RawMessage) (*store.Submission, *setError, error) {
+func createSubmission(ctx context.Context, c *jmap.Call, src *Source, limits jmap.Limits, raw json.RawMessage) (*store.Submission, *jmap.SetError, error) {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
-		return nil, &setError{Type: "invalidProperties", Description: "an EmailSubmission is an object"}, nil
+		return nil, &jmap.SetError{Type: "invalidProperties", Description: "an EmailSubmission is an object"}, nil
 	}
 	for _, prop := range slices.Sorted(maps.Keys(fields)) {
 		switch {
@@ -478,23 +475,23 @@ func createSubmission(ctx context.Context, c *jmap.Call, src *Source, limits jma
 			// The one value it can have may be given.
 			var status string
 			if json.Unmarshal(fields[prop], &status) != nil || status != "final" {
-				return nil, invalidProperty(prop, "a message is sent at once, so undoStatus is final"), nil
+				return nil, jmap.InvalidProperty(prop, "a message is sent at once, so undoStatus is final"), nil
 			}
 		case slices.Contains(submissionServerSet, prop):
-			return nil, invalidProperty(prop, "%s is set by the server", prop), nil
+			return nil, jmap.InvalidProperty(prop, "%s is set by the server", prop), nil
 		default:
-			return nil, invalidProperty(prop, "an EmailSubmission has no property %s", prop), nil
+			return nil, jmap.InvalidProperty(prop, "an EmailSubmission has no property %s", prop), nil
 		}
 	}
 
-	idRef := func(prop string) (string, *setError) {
+	idRef := func(prop string) (string, *jmap.SetError) {
 		var ref string
 		if json.Unmarshal(fields[prop], &ref) != nil || ref == "" {
-			return "", invalidProperty(prop, "%s is required", prop)
+			return "", jmap.InvalidProperty(prop, "%s is required", prop)
 		}
 		id, ok := c.ResolveID(ref)
 		if !ok {
-			return "", invalidProperty(prop, "nothing was created as %s", ref)
+			return "", jmap.InvalidProperty(prop, "nothing was created as %s", ref)
 		}
 		return id, nil
 	}
@@ -512,7 +509,7 @@ func createSubmission(ctx context.Context, c *jmap.Call, src *Source, limits jma
 	}
 	i := slices.IndexFunc(identities, func(id store.Identity) bool { return id.ID == identityID })
 	if i < 0 {
-		return nil, invalidProperty("identityId", "there is no identity with that id"), nil
+		return nil, jmap.InvalidProperty("identityId", "there is no identity with that id"), nil
 	}
 	identity := identities[i]
 	emails, _, err := src.Index.Emails(ctx, []string{emailID})
@@ -520,16 +517,16 @@ func createSubmission(ctx context.Context, c *jmap.Call, src *Source, limits jma
 		return nil, nil, err
 	}
 	if len(emails) == 0 {
-		return nil, invalidProperty("emailId", "there is no message with that id"), nil
+		return nil, jmap.InvalidProperty("emailId", "there is no message with that id"), nil
 	}
 	email := emails[0]
 
 	if src.Sender == nil {
-		return nil, &setError{Type: "forbiddenToSend", Description: "sending is not set up for this account: its configuration names no smtp server"}, nil
+		return nil, &jmap.SetError{Type: "forbiddenToSend", Description: "sending is not set up for this account: its configuration names no smtp server"}, nil
 	}
 	maxSize := limits.MaxSizeUpload
 	if email.Size > maxSize {
-		return nil, &setError{Type: "tooLarge", MaxSize: maxSize, Description: fmt.Sprintf("a message may be at most %d bytes", maxSize)}, nil
+		return nil, &jmap.SetError{Type: "tooLarge", MaxSize: maxSize, Description: fmt.Sprintf("a message may be at most %d bytes", maxSize)}, nil
 	}
 
 	r, err := openBlob(ctx, src, messageBlob(email.ID))
@@ -537,7 +534,7 @@ func createSubmission(ctx context.Context, c *jmap.Call, src *Source, limits jma
 		if src.Stale != nil {
 			src.Stale()
 		}
-		return nil, invalidProperty("emailId", "the message is no longer on the mail server"), nil
+		return nil, jmap.InvalidProperty("emailId", "the message is no longer on the mail server"), nil
 	}
 	if err != nil {
 		return nil, nil, err
@@ -548,7 +545,7 @@ func createSubmission(ctx context.Context, c *jmap.Call, src *Source, limits jma
 		return nil, nil, err
 	}
 	if int64(len(data)) > maxSize {
-		return nil, &setError{Type: "tooLarge", MaxSize: maxSize, Description: fmt.Sprintf("a message may be at most %d bytes", maxSize)}, nil
+		return nil, &jmap.SetError{Type: "tooLarge", MaxSize: maxSize, Description: fmt.Sprintf("a message may be at most %d bytes", maxSize)}, nil
 	}
 
 	// What is read here and what is sent have to be the same lines. The
@@ -621,7 +618,7 @@ func strictAddresses(v string) ([]string, bool) {
 // the envelope the client gave, or one made from the message's header as
 // RFC 8621 (7) says. The header's From must be the identity's, and the
 // return address one the configuration allows.
-func envelope(src *Source, identity store.Identity, header []field, raw json.RawMessage) (smtpsend.Envelope, *setError) {
+func envelope(src *Source, identity store.Identity, header []field, raw json.RawMessage) (smtpsend.Envelope, *jmap.SetError) {
 	var env smtpsend.Envelope
 	allowed := func(addr string) bool {
 		return MayUse([]string{identity.Email}, addr) && MayUse(src.Addresses, addr)
@@ -629,19 +626,19 @@ func envelope(src *Source, identity store.Identity, header []field, raw json.Raw
 
 	froms := values(header, "From")
 	if len(froms) != 1 {
-		return env, &setError{Type: "invalidEmail", Properties: []string{"from"}, Description: "the message needs one From field"}
+		return env, &jmap.SetError{Type: "invalidEmail", Properties: []string{"from"}, Description: "the message needs one From field"}
 	}
 	from, ok := strictAddresses(froms[0])
 	if !ok {
-		return env, &setError{Type: "invalidEmail", Properties: []string{"from"}, Description: "the message's From field cannot be read as addresses"}
+		return env, &jmap.SetError{Type: "invalidEmail", Properties: []string{"from"}, Description: "the message's From field cannot be read as addresses"}
 	}
 	for _, a := range from {
 		if !allowed(a) {
-			return env, &setError{Type: "forbiddenFrom", Description: "the message is from an address its identity does not allow"}
+			return env, &jmap.SetError{Type: "forbiddenFrom", Description: "the message is from an address its identity does not allow"}
 		}
 	}
 
-	if len(raw) > 0 && !isNull(raw) {
+	if len(raw) > 0 && !jmap.IsNull(raw) {
 		type address struct {
 			Email      *string         `json:"email"`
 			Parameters json.RawMessage `json:"parameters"`
@@ -651,28 +648,28 @@ func envelope(src *Source, identity store.Identity, header []field, raw json.Raw
 			RcptTo   []address `json:"rcptTo"`
 		}
 		if json.Unmarshal(raw, &e) != nil || e.MailFrom == nil || e.MailFrom.Email == nil || e.RcptTo == nil {
-			return env, invalidProperty("envelope", "an envelope has mailFrom and rcptTo")
+			return env, jmap.InvalidProperty("envelope", "an envelope has mailFrom and rcptTo")
 		}
 		noParams := func(p json.RawMessage) bool {
-			return len(p) == 0 || isNull(p) || bytes.Equal(bytes.Join(bytes.Fields(p), nil), []byte("{}"))
+			return len(p) == 0 || jmap.IsNull(p) || bytes.Equal(bytes.Join(bytes.Fields(p), nil), []byte("{}"))
 		}
 		if !noParams(e.MailFrom.Parameters) {
-			return env, invalidProperty("envelope", "no SMTP parameters are supported")
+			return env, jmap.InvalidProperty("envelope", "no SMTP parameters are supported")
 		}
 		env.From = *e.MailFrom.Email
 		for _, r := range e.RcptTo {
 			if r.Email == nil {
-				return env, invalidProperty("envelope", "every recipient needs an email")
+				return env, jmap.InvalidProperty("envelope", "every recipient needs an email")
 			}
 			if !noParams(r.Parameters) {
-				return env, invalidProperty("envelope", "no SMTP parameters are supported")
+				return env, jmap.InvalidProperty("envelope", "no SMTP parameters are supported")
 			}
 			if !slices.Contains(env.To, *r.Email) {
 				env.To = append(env.To, *r.Email)
 			}
 		}
 		if !validEmail(env.From) || strings.HasPrefix(env.From, "*@") || !MayUse(src.Addresses, env.From) {
-			return env, &setError{Type: "forbiddenMailFrom", Description: "the configuration does not allow that return address"}
+			return env, &jmap.SetError{Type: "forbiddenMailFrom", Description: "the configuration does not allow that return address"}
 		}
 	} else {
 		// The return address is the Sender's, or else the From's, and must
@@ -680,7 +677,7 @@ func envelope(src *Source, identity store.Identity, header []field, raw json.Raw
 		// with the identity's own.
 		list, prop := from, "from"
 		if senders := values(header, "Sender"); len(senders) > 1 {
-			return env, &setError{Type: "invalidEmail", Properties: []string{"sender"}, Description: "the message has more than one Sender field"}
+			return env, &jmap.SetError{Type: "invalidEmail", Properties: []string{"sender"}, Description: "the message has more than one Sender field"}
 		} else if len(senders) == 1 {
 			list, prop = nil, "sender"
 			if got, ok := strictAddresses(senders[0]); ok {
@@ -688,14 +685,14 @@ func envelope(src *Source, identity store.Identity, header []field, raw json.Raw
 			}
 		}
 		if len(list) != 1 {
-			return env, &setError{Type: "invalidEmail", Properties: []string{prop}, Description: "the message's " + prop + " must name one address to send from"}
+			return env, &jmap.SetError{Type: "invalidEmail", Properties: []string{prop}, Description: "the message's " + prop + " must name one address to send from"}
 		}
 		env.From = list[0]
 		if !allowed(env.From) {
 			env.From = identity.Email
 		}
 		if strings.HasPrefix(env.From, "*@") {
-			return env, &setError{Type: "forbiddenMailFrom", Description: "the identity names a whole domain, and the message no single address in it"}
+			return env, &jmap.SetError{Type: "forbiddenMailFrom", Description: "the identity names a whole domain, and the message no single address in it"}
 		}
 		seen := map[string]bool{}
 		for _, name := range []string{"To", "Cc", "Bcc"} {
@@ -712,9 +709,9 @@ func envelope(src *Source, identity store.Identity, header []field, raw json.Raw
 
 	switch {
 	case len(env.To) == 0:
-		return env, &setError{Type: "noRecipients", Description: "the message has no recipients"}
+		return env, &jmap.SetError{Type: "noRecipients", Description: "the message has no recipients"}
 	case len(env.To) > maxRecipients:
-		return env, &setError{Type: "tooManyRecipients", MaxRecipients: maxRecipients, Description: fmt.Sprintf("a message may have at most %d recipients", maxRecipients)}
+		return env, &jmap.SetError{Type: "tooManyRecipients", MaxRecipients: maxRecipients, Description: fmt.Sprintf("a message may have at most %d recipients", maxRecipients)}
 	}
 	var bad []string
 	for _, to := range env.To {
@@ -723,14 +720,14 @@ func envelope(src *Source, identity store.Identity, header []field, raw json.Raw
 		}
 	}
 	if len(bad) > 0 {
-		return env, &setError{Type: "invalidRecipients", InvalidRecipients: bad, Description: "some recipients are not addresses"}
+		return env, &jmap.SetError{Type: "invalidRecipients", InvalidRecipients: bad, Description: "some recipients are not addresses"}
 	}
 	return env, nil
 }
 
 // sendError turns a failure to send into the client's SetError, or, for a
 // failure that is not about this message, an error.
-func sendError(src *Source, err error, maxSize int64) (*setError, error) {
+func sendError(src *Source, err error, maxSize int64) (*jmap.SetError, error) {
 	var se *smtpsend.Error
 	if !errors.As(err, &se) {
 		return nil, err
@@ -745,30 +742,30 @@ func sendError(src *Source, err error, maxSize int64) (*setError, error) {
 	case smtpsend.Refused:
 		switch se.Step {
 		case smtpsend.StepTo:
-			return &setError{Type: "invalidRecipients", InvalidRecipients: se.Recipients, Description: said("the mail server refused some recipients")}, nil
+			return &jmap.SetError{Type: "invalidRecipients", InvalidRecipients: se.Recipients, Description: said("the mail server refused some recipients")}, nil
 		case smtpsend.StepFrom:
-			return &setError{Type: "forbiddenMailFrom", Description: said("the mail server refused the return address")}, nil
+			return &jmap.SetError{Type: "forbiddenMailFrom", Description: said("the mail server refused the return address")}, nil
 		}
-		return &setError{Type: "forbiddenToSend", Description: said("the mail server refused the message")}, nil
+		return &jmap.SetError{Type: "forbiddenToSend", Description: said("the mail server refused the message")}, nil
 	case smtpsend.TooLarge:
 		max := se.MaxSize
 		if max <= 0 || max > maxSize {
 			max = maxSize
 		}
-		return &setError{Type: "tooLarge", MaxSize: max, Description: said("the message is too large for the mail server")}, nil
+		return &jmap.SetError{Type: "tooLarge", MaxSize: max, Description: said("the message is too large for the mail server")}, nil
 	case smtpsend.Temporary:
-		return &setError{Type: "forbiddenToSend", Description: said("the mail server is not taking the message now; try again later")}, nil
+		return &jmap.SetError{Type: "forbiddenToSend", Description: said("the mail server is not taking the message now; try again later")}, nil
 	case smtpsend.LoginRefused:
-		return &setError{Type: "forbiddenToSend", Description: "the mail server refused Kittiwake's login; check the account's password in its configuration"}, nil
+		return &jmap.SetError{Type: "forbiddenToSend", Description: "the mail server refused Kittiwake's login; check the account's password in its configuration"}, nil
 	case smtpsend.Unsupported:
 		src.log().Warn("sending failed", "error", err)
-		return &setError{Type: "forbiddenToSend", Description: "the message could not be sent: " + se.Error()}, nil
+		return &jmap.SetError{Type: "forbiddenToSend", Description: "the message could not be sent: " + se.Error()}, nil
 	case smtpsend.Uncertain:
 		src.log().Warn("the mail server did not confirm a message; it may have been sent", "error", err)
-		return &setError{Type: "forbiddenToSend", Description: "the mail server did not confirm the message, so it may have been sent; check before sending it again"}, nil
+		return &jmap.SetError{Type: "forbiddenToSend", Description: "the mail server did not confirm the message, so it may have been sent; check before sending it again"}, nil
 	}
 	src.log().Warn("sending failed", "error", err)
-	return &setError{Type: "forbiddenToSend", Description: "the mail server could not be reached; try again later"}, nil
+	return &jmap.SetError{Type: "forbiddenToSend", Description: "the mail server could not be reached; try again later"}, nil
 }
 
 // withoutFields returns msg with every header field of the given names

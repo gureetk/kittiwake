@@ -143,7 +143,7 @@ func queryMailboxes(ctx context.Context, src *Source, args mailboxQueryArgs) ([]
 	if err != nil {
 		return nil, "", err
 	}
-	objects := mailboxObjects(boxes, counts, src.Writer != nil, src.Sender != nil)
+	objects := mailboxObjects(boxes, counts, src.Sender != nil)
 	all := make([]map[string]any, 0, len(objects))
 	for _, o := range objects {
 		all = append(all, o)

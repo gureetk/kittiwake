@@ -489,3 +489,17 @@ var SystemKeywords = map[string]Flags{
 	"$answered": FlagAnswered,
 	"$draft":    FlagDraft,
 }
+
+// ValidKeyword reports whether k may be a keyword (RFC 8621, section
+// 4.1.1): 1 to 255 visible ASCII characters other than ( ) { ] % * " and \.
+func ValidKeyword(k string) bool {
+	if len(k) == 0 || len(k) > 255 {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		if c := k[i]; c <= ' ' || c >= 0x7f || strings.IndexByte(`(){]%*"\`, c) >= 0 {
+			return false
+		}
+	}
+	return true
+}

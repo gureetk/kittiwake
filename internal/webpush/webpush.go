@@ -147,56 +147,6 @@ func encrypt(keys Keys, message []byte, private *ecdh.PrivateKey, salt []byte) (
 	return gcm.Seal(body, nonce, record, nil), nil
 }
 
-// Decrypt reverses Encrypt for the holder of the device's private key.
-// Kittiwake never receives push messages; Decrypt is here for tests, which
-// play the device.
-func Decrypt(private *ecdh.PrivateKey, auth, body []byte) ([]byte, error) {
-	if len(body) < saltLen+5 {
-		return nil, errors.New("the body is shorter than its header")
-	}
-	salt := body[:saltLen]
-	rs := binary.BigEndian.Uint32(body[saltLen:])
-	idLen := int(body[saltLen+4])
-	if len(body) < saltLen+5+idLen {
-		return nil, errors.New("the body is shorter than its header")
-	}
-	sender, err := ecdh.P256().NewPublicKey(body[saltLen+5 : saltLen+5+idLen])
-	if err != nil {
-		return nil, errors.New("the header does not carry the sender's public key")
-	}
-	record := body[saltLen+5+idLen:]
-	if len(record) > int(rs) || len(record) <= tagLen {
-		return nil, errors.New("the body is not a single record")
-	}
-
-	shared, err := private.ECDH(sender)
-	if err != nil {
-		return nil, err
-	}
-	cek, nonce, err := derive(shared, auth, private.PublicKey().Bytes(), sender.Bytes(), salt)
-	if err != nil {
-		return nil, err
-	}
-	gcm, err := newGCM(cek)
-	if err != nil {
-		return nil, err
-	}
-	plain, err := gcm.Open(nil, nonce, record, nil)
-	if err != nil {
-		return nil, errors.New("the body does not decrypt with these keys")
-	}
-	// Strip padding: zeros after the delimiter, which must be 2 in the
-	// last record.
-	end := len(plain) - 1
-	for end >= 0 && plain[end] == 0 {
-		end--
-	}
-	if end < 0 || plain[end] != 2 {
-		return nil, errors.New("the record does not end as a last record should")
-	}
-	return plain[:end], nil
-}
-
 // derive computes the content encryption key and nonce from the shared
 // secret, as RFC 8291 section 3.4 and RFC 8188 section 2.2 describe.
 // devicePublic and senderPublic are uncompressed keys.

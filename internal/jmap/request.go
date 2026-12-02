@@ -387,3 +387,23 @@ func resolveReferences(args json.RawMessage, earlier []*response, limit int64, d
 	}
 	return out, nil
 }
+
+// IsNull reports whether a value in a request is null.
+func IsNull(raw json.RawMessage) bool { return bytes.Equal(bytes.TrimSpace(raw), []byte("null")) }
+
+// NullIfEmpty returns m, or nil for a response to show as null when m has
+// nothing in it, as the parts of a /set response do (RFC 8620, 5.3).
+func NullIfEmpty[V any](m map[string]V) any {
+	if len(m) == 0 {
+		return nil
+	}
+	return m
+}
+
+// NullIfEmptyList is NullIfEmpty for a list.
+func NullIfEmptyList(list []string) any {
+	if len(list) == 0 {
+		return nil
+	}
+	return list
+}

@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gureetk/kittiwake/internal/charset"
 	"github.com/gureetk/kittiwake/internal/imaptest"
 )
 
@@ -495,7 +496,7 @@ func TestCharsetReader(t *testing.T) {
 		{"iso-8859-15*fr", "\xbd", "œ"},
 	}
 	for _, tt := range tests {
-		r, err := charsetReader(tt.charset, strings.NewReader(tt.input))
+		r, err := charset.Reader(tt.charset, strings.NewReader(tt.input))
 		if err != nil {
 			t.Errorf("%s: %v", tt.charset, err)
 			continue
@@ -506,9 +507,9 @@ func TestCharsetReader(t *testing.T) {
 		}
 	}
 
-	for _, charset := range []string{"utf-7", "", "x", "nonsense-charset"} {
-		if _, err := charsetReader(charset, strings.NewReader("abc")); err == nil {
-			t.Errorf("%q: accepted, want it reported as unsupported", charset)
+	for _, name := range []string{"utf-7", "", "x", "nonsense-charset"} {
+		if _, err := charset.Reader(name, strings.NewReader("abc")); err == nil {
+			t.Errorf("%q: accepted, want it reported as unsupported", name)
 		}
 	}
 }
