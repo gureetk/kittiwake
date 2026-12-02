@@ -69,6 +69,10 @@ func TestFlags(t *testing.T) {
 	if !slices.Equal(keywords, []string{"$forwarded", "work"}) {
 		t.Errorf("keywords %q", keywords)
 	}
+	// The index keeps keywords sorted and once each.
+	if _, keywords, _ := flags([]string{"Work", "$alpha", "work", "$Seen"}); !slices.Equal(keywords, []string{"$alpha", "work"}) {
+		t.Errorf("keywords %q, want them sorted and once each", keywords)
+	}
 	if _, _, deleted := flags([]string{`\Deleted`}); !deleted {
 		t.Error(`\Deleted not noticed`)
 	}

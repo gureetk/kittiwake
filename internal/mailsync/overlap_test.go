@@ -98,8 +98,12 @@ func TestAFolderChangedOnEveryReadWaits(t *testing.T) {
 			t.Error(err)
 		}
 	}
+	lastFull := f.sync.lastFull
 	f.sweep(true)
 	f.sync.betweenReads = nil
+	if !f.sync.lastFull.Equal(lastFull) {
+		t.Error("a sweep that left its folders for the next counts as a full one")
+	}
 	if reads != planTries {
 		t.Fatalf("the folder was read %d times, want %d", reads, planTries)
 	}
@@ -120,5 +124,127 @@ func TestAFolderChangedOnEveryReadWaits(t *testing.T) {
 	f.sweep(false)
 	if got := f.email(id); got.Flags != store.FlagSeen|store.FlagFlagged {
 		t.Errorf("flags %v after the sweep that followed", got.Flags)
+	}
+}
+
+// A client's change of flags made while a sweep reads new messages, after
+// the sweep worked out what had changed, is not undone by it.
+func TestAChangeWhileNewMessagesAreReadIsKept(t *testing.T) {
+	f := newFixture(t)
+	one := f.srv.DeliverMessage("INBOX", message("<one@example.org>", "One"))
+	f.sweep(true)
+	ctx := context.Background()
+	id := f.folder("INBOX")[one].ID
+
+	// Another client flags the message, and new mail arrives.
+	f.srv.SetFlags("INBOX", one, imap.FlagFlagged)
+	two := f.srv.DeliverMessage("INBOX", message("<two@example.org>", "Two"))
+	tries := 0
+	f.sync.beforeLast = func() {
+		tries++
+		if tries > 1 {
+			return
+		}
+		f.srv.SetFlags("INBOX", one, imap.FlagFlagged, imap.FlagSeen)
+		if err := f.idx.Record(ctx, &store.Written{Flags: []store.WrittenFlags{{ID: id, Flags: store.FlagSeen | store.FlagFlagged}}}); err != nil {
+			t.Error(err)
+		}
+	}
+	f.sweep(false)
+	f.sync.beforeLast = nil
+
+	if tries != 2 {
+		t.Errorf("the sweep worked out its last batch %d times, want 2", tries)
+	}
+	if got := f.email(id).Flags; got != store.FlagSeen|store.FlagFlagged {
+		t.Errorf("flags %v in the index, want the client's", got)
+	}
+	if _, ok := f.folder("INBOX")[two]; !ok {
+		t.Error("the new message is not in the index")
+	}
+	state, _ := f.idx.State(ctx, store.TypeEmail)
+	f.sweep(true)
+	if after, _ := f.idx.State(ctx, store.TypeEmail); after != state {
+		t.Error("the next sweep found something to put right")
+	}
+}
+
+// SyncFolders, asked for one folder, also takes in a folder another client
+// renamed, so that its messages keep their ids.
+func TestSyncFoldersKeepsAFolderRenamedElsewhere(t *testing.T) {
+	f := newFixture(t)
+	f.srv.CreateFolder("Drafts")
+	f.srv.CreateFolder("Work")
+	uid := f.srv.DeliverMessage("Work", message("<work@example.org>", "Work"))
+	f.sweep(true)
+	ctx := context.Background()
+	id := f.folder("Work")[uid].ID
+
+	f.srv.RenameFolder("Work", "Projects")
+	if err := f.sync.SyncFolders(ctx, "Drafts"); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.folder("Projects")[uid].ID; got != id {
+		t.Fatalf("the message in the renamed folder is %q, was %q", got, id)
+	}
+	state, _ := f.idx.State(ctx, store.TypeEmail)
+	f.sweep(true)
+	if after, _ := f.idx.State(ctx, store.TypeEmail); after != state {
+		t.Error("the next sweep found something to put right")
+	}
+}
+
+// A client's change of folders waits for a sweep under way, which listed
+// the folders before it, to finish: the sweep would otherwise put the old
+// list back.
+func TestAFolderChangeWaitsForASweep(t *testing.T) {
+	f := newFixture(t)
+	f.srv.CreateFolder("Work")
+	uid := f.srv.DeliverMessage("Work", message("<work@example.org>", "Work"))
+	f.sweep(true)
+	ctx := context.Background()
+	box := f.mailboxes()["Work"]
+	id := f.folder("Work")[uid].ID
+
+	done := make(chan error, 1)
+	f.sync.betweenReads = func(folder string) {
+		if folder != "Work" {
+			return
+		}
+		f.sync.betweenReads = nil
+		queued, changed := make(chan struct{}), make(chan struct{})
+		f.sync.queued = func() { close(queued) }
+		go func() {
+			done <- f.sync.ChangeFolders(ctx, func(sync func(context.Context, ...string) error) error {
+				defer close(changed)
+				f.srv.RenameFolder("Work", "Projects")
+				if err := f.idx.RenameMailbox(ctx, "Work", "Projects", "/"); err != nil {
+					return err
+				}
+				return sync(ctx, "Projects")
+			})
+		}()
+		// Either the change waits for the sweep, or it is made now.
+		select {
+		case <-queued:
+		case <-changed:
+		}
+	}
+	f.sweep(true)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+
+	boxes := f.mailboxes()
+	if _, ok := boxes["Work"]; ok || boxes["Projects"].ID != box.ID {
+		t.Fatalf("mailboxes %v; the renamed one should keep id %s", boxes, box.ID)
+	}
+	if got := f.folder("Projects")[uid].ID; got != id {
+		t.Fatalf("the message in the renamed folder is %q, was %q", got, id)
+	}
+	state, _ := f.idx.State(ctx, store.TypeEmail)
+	f.sweep(true)
+	if after, _ := f.idx.State(ctx, store.TypeEmail); after != state {
+		t.Error("the next sweep found something to put right")
 	}
 }

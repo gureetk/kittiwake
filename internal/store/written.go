@@ -39,6 +39,10 @@ type WrittenMove struct {
 func (a *Account) Record(ctx context.Context, w *Written) error {
 	var moved bool
 	err := a.st.write(ctx, func(tx *sql.Tx) error {
+		// A sync that read the mailbox before this change must not write
+		// what it found over it. Writes are taken in turn, so one that
+		// comes after this sees the mark moved.
+		a.wrote()
 		t, err := a.begin(ctx, tx)
 		if err != nil {
 			return err

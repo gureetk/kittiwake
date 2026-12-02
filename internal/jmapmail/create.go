@@ -597,11 +597,13 @@ func addMessage(ctx context.Context, src *Source, box store.Mailbox, kw map[stri
 
 	id := ""
 	if added.UID != 0 {
-		_, uids, err := src.Index.Folder(ctx, box.Name)
+		synced, uids, err := src.Index.Folder(ctx, box.Name)
 		if err != nil {
 			return nil, nil, err
 		}
-		if m, ok := uids[added.UID]; ok {
+		// The UID counts only under the UIDVALIDITY given with it: if the
+		// folder has been renumbered since, another message may have it.
+		if m, ok := uids[added.UID]; ok && synced != nil && synced.UIDValidity == added.UIDValidity {
 			id = m.ID
 		}
 	}

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -21,6 +22,42 @@ type Batch struct {
 	// Syncs brings folders up to date. A folder that is new to the index
 	// must be in Folders.
 	Syncs []FolderSync
+
+	// Writes, when set, is what Account.Writes returned before the batch
+	// was worked out. If a client's change has been recorded since, the
+	// batch may undo it, and Apply writes nothing and returns ErrOverlap.
+	// A batch that only adds new messages needs no such check.
+	Writes WriteMark
+}
+
+// ErrOverlap is returned by Apply for a batch worked out before a client's
+// change that has since been recorded. The sync has to read again.
+var ErrOverlap = errors.New("store: a client changed messages while the batch was worked out")
+
+// WriteMark marks a point in the run of a client's changes to an
+// account's messages. The zero WriteMark marks none.
+type WriteMark struct{ n uint64 }
+
+// Writes returns a mark that a later Record moves on from. A sync takes it
+// before it reads anything and passes it to Apply with what it read.
+//
+// A client's change goes to the mail server first and then to the index,
+// at once, by Record. A sync that read the server before the change and
+// the index after it would take the index being ahead for the server
+// having changed back, and one that read both before would write what it
+// found over the change. The mark lets Apply see both.
+func (a *Account) Writes() WriteMark {
+	a.st.mu.Lock()
+	defer a.st.mu.Unlock()
+	return WriteMark{a.st.writes[a.key] + 1}
+}
+
+// wrote moves the account's mark on. It is called inside the transaction
+// that records a client's change, which no Apply can overlap.
+func (a *Account) wrote() {
+	a.st.mu.Lock()
+	a.st.writes[a.key]++
+	a.st.mu.Unlock()
 }
 
 // FolderInfo describes a folder on the server.
@@ -85,12 +122,15 @@ type NewEmail struct {
 // Apply writes a batch to the index.
 //
 // A message that leaves one folder and appears in another within the same
-// batch keeps its id: that is a move. It is recognised by its Message-ID
-// and size. Anything else that leaves the index is destroyed, and anything
+// batch keeps its id: that is a move. It is recognised by its Message-ID,
+// size and header. Anything else that leaves the index is destroyed, and anything
 // that arrives is new.
 func (a *Account) Apply(ctx context.Context, b *Batch) error {
 	var moved bool
 	err := a.st.write(ctx, func(tx *sql.Tx) error {
+		if b.Writes != (WriteMark{}) && a.Writes() != b.Writes {
+			return ErrOverlap
+		}
 		t, err := a.begin(ctx, tx)
 		if err != nil {
 			return err
@@ -127,6 +167,10 @@ type applier struct {
 	pool    map[poolKey][]pooled
 	pooledN int
 	added   []addition
+
+	// renumbered holds the mailboxes whose folders the server renumbered
+	// in this batch.
+	renumbered map[string]bool
 
 	// places holds where clients saw each mailbox before a folder came or
 	// went, which can move the mailboxes below it; nil if none did.
@@ -297,6 +341,10 @@ func (ap *applier) applySync(s *FolderSync) error {
 		if err := ap.poolWhere("mailbox = ?", box); err != nil {
 			return err
 		}
+		if ap.renumbered == nil {
+			ap.renumbered = make(map[string]bool)
+		}
+		ap.renumbered[box] = true
 	} else if len(s.Vanished) > 0 {
 		if err := ap.poolWhere("mailbox = ? AND uid IN (SELECT value FROM json_each(?))", box, uidList(s.Vanished)); err != nil {
 			return err
@@ -425,18 +473,14 @@ func (ap *applier) place(add addition) error {
 
 	if hash != nil {
 		key := poolKey{string(hash), e.Size}
-		if candidates := ap.pool[key]; len(candidates) > 0 {
-			// Moved. A candidate from the same folder is the likelier one
-			// when the folder was renumbered; otherwise the oldest pooled.
-			pick := 0
-			for i, c := range candidates {
-				if c.mailbox == add.mailbox {
-					pick = i
-					break
-				}
-			}
-			p := candidates[pick]
-			ap.pool[key] = slices.Delete(candidates, pick, pick+1)
+		pick, err := ap.recognise(ap.pool[key], add)
+		if err != nil {
+			return err
+		}
+		if pick >= 0 {
+			// Moved.
+			p := ap.pool[key][pick]
+			ap.pool[key] = slices.Delete(ap.pool[key], pick, pick+1)
 			_, err := ap.tx.ExecContext(ap.ctx,
 				"UPDATE emails SET mailbox = ?, uid = ?, flags = ?, keywords = ? WHERE account = ? AND id = ?",
 				add.mailbox, e.UID, e.Flags, keywords, ap.a.key, p.id)
@@ -490,6 +534,48 @@ func (ap *applier) place(add addition) error {
 		return ap.record(TypeThread, thread, created)
 	}
 	return ap.record(TypeThread, thread, updated)
+}
+
+// recognise returns which of the pooled messages with the new message's
+// Message-ID and size is the new message, or -1 if none is.
+//
+// A message keeps its UID for as long as it stays in a folder, unless the
+// folder is renumbered, so one that left a folder that was not is not back
+// in it: what took its place, as a draft saved again does, is another
+// message. A candidate from the same folder is the likelier one when the
+// folder was renumbered; otherwise the oldest pooled. Either way it has to
+// have the same header as the new message, or the index would go on
+// showing the subject and preview of the message that left.
+func (ap *applier) recognise(candidates []pooled, add addition) (int, error) {
+	var order []int
+	if ap.renumbered[add.mailbox] {
+		for i, c := range candidates {
+			if c.mailbox == add.mailbox {
+				order = append(order, i)
+			}
+		}
+	}
+	for i, c := range candidates {
+		if c.mailbox != add.mailbox {
+			order = append(order, i)
+		}
+	}
+	for _, i := range order {
+		id := candidates[i].id
+		var sealed []byte
+		if err := ap.tx.QueryRowContext(ap.ctx, "SELECT header FROM email_content WHERE account = ? AND id = ?",
+			ap.a.key, id).Scan(&sealed); err != nil {
+			return -1, err
+		}
+		header, err := ap.a.st.seal.open(sealed, ap.a.sealContext(sealedHeader, id))
+		if err != nil {
+			return -1, err
+		}
+		if bytes.Equal(header, add.email.Header) {
+			return i, nil
+		}
+	}
+	return -1, nil
 }
 
 // assignThread finds the thread a message belongs to by its own Message-ID

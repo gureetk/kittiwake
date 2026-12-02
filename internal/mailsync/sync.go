@@ -79,8 +79,12 @@ type Syncer struct {
 	dirty   map[string]bool // folders to sync whatever their status says
 
 	// betweenReads, in tests, runs after a folder has been read from the
-	// server and before it is read from the index.
+	// server and before it is read from the index; beforeLast before the
+	// last batch of a sync is written; and queued when ChangeFolders has
+	// to wait for a sweep.
 	betweenReads func(folder string)
+	beforeLast   func()
+	queued       func()
 }
 
 // New returns a Syncer. Nothing happens until Run or Sweep.
@@ -201,7 +205,7 @@ func (s *Syncer) Sweep(ctx context.Context, full bool) error {
 	s.dirty = nil
 	s.dirtyMu.Unlock()
 
-	sw := &sweep{s: s, ctx: ctx, infos: infos, indexed: indexed}
+	var due []string
 	for _, name := range names {
 		st, ok := statuses[name]
 		if !ok {
@@ -210,11 +214,10 @@ func (s *Syncer) Sweep(ctx context.Context, full bool) error {
 		if _, known := indexed[name]; known && !full && !dirty[name] && s.last[name] == st {
 			continue
 		}
-		if err := sw.plan(name); err != nil {
-			return err
-		}
+		due = append(due, name)
 	}
-	if err := sw.run(); err != nil {
+	sw, done, err := s.bring(ctx, infos, due)
+	if err != nil || !done {
 		// What was asked for has not been done; it waits for the next try.
 		s.dirtyMu.Lock()
 		for name := range dirty {
@@ -261,9 +264,40 @@ func (s *Syncer) Sweep(ctx context.Context, full bool) error {
 // SyncFolders brings the given folders up to date now, whatever their
 // status says, and returns once the index has them, as after a message is
 // added to one. It waits for a sweep under way to finish first.
+//
+// Folders new to the index are synced with them. The folder list is
+// written whole, and a folder another client renamed is one of those that
+// go and one of those that come: its messages are recognised as they
+// arrive under the new name only if that is synced in the same batch.
 func (s *Syncer) SyncFolders(ctx context.Context, names ...string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.syncFolders(ctx, names)
+}
+
+// ChangeFolders runs change, which changes folders on the server and then
+// in the index, as a client's Mailbox/set does, in turn with sweeps and
+// SyncFolders. It waits for a sweep under way to finish first.
+//
+// A sweep that listed the folders before such a change would write the
+// list it read after it, and one that listed them between the change on
+// the server and the one in the index would see a folder go and another
+// come. Either way a renamed folder would lose its id and its messages
+// theirs. change is given a function to use in place of SyncFolders,
+// which would wait for change to end.
+func (s *Syncer) ChangeFolders(ctx context.Context, change func(sync func(ctx context.Context, names ...string) error) error) error {
+	if !s.mu.TryLock() {
+		if s.queued != nil {
+			s.queued()
+		}
+		s.mu.Lock()
+	}
+	defer s.mu.Unlock()
+	return change(func(ctx context.Context, names ...string) error { return s.syncFolders(ctx, names) })
+}
+
+// syncFolders is SyncFolders for a caller that holds mu.
+func (s *Syncer) syncFolders(ctx context.Context, names []string) error {
 	folders, err := s.r.Folders(ctx)
 	if err != nil {
 		return fmt.Errorf("listing folders: %w", err)
@@ -275,19 +309,68 @@ func (s *Syncer) SyncFolders(ctx context.Context, names ...string) error {
 	if err != nil {
 		return err
 	}
-	indexed := make(map[string]store.Mailbox, len(boxes))
-	for _, b := range boxes {
-		indexed[b.Name] = b
-	}
-	sw := &sweep{s: s, ctx: ctx, infos: folderInfos(folders), indexed: indexed}
+	var due []string
 	for _, f := range folders {
-		if f.Selectable && slices.Contains(names, f.Name) {
-			if err := sw.plan(f.Name); err != nil {
-				return err
-			}
+		if !f.Selectable {
+			continue
+		}
+		if slices.Contains(names, f.Name) || !slices.ContainsFunc(boxes, func(b store.Mailbox) bool { return b.Name == f.Name }) {
+			due = append(due, f.Name)
 		}
 	}
-	return sw.run()
+	_, _, err = s.bring(ctx, folderInfos(folders), due)
+	return err
+}
+
+// planTries is how often a sync reads its folders again because a client
+// changed a message meanwhile.
+const planTries = 3
+
+// bring syncs the named folders and writes the folder list.
+//
+// A client changes a message on the server first and then in the index,
+// which it writes to at once and does not leave to the next sweep. If that
+// falls between the sync's reading a folder from the server and its
+// writing what it found, the index is ahead of what was read from the
+// server, and the difference would be taken for a change on the server: a
+// flag just set would be cleared again, and a message just moved would be
+// destroyed, to come back under another id. The server would not be
+// touched, and the next sweep would put the index right, but clients would
+// have been told. So the last batch, which holds every departure and
+// change of flags, is refused if a client's change was recorded after the
+// sync began to read, and the folders are read again. Nothing else writes
+// messages to the index meanwhile, since syncs take turns.
+//
+// It reports false if a client changed something on every try: the
+// folders are then left for the next sweep, and asked for again.
+func (s *Syncer) bring(ctx context.Context, infos []store.FolderInfo, names []string) (*sweep, bool, error) {
+	for try := 1; ; try++ {
+		mark := s.idx.Writes()
+		boxes, err := s.idx.Mailboxes(ctx)
+		if err != nil {
+			return nil, false, err
+		}
+		indexed := make(map[string]store.Mailbox, len(boxes))
+		for _, b := range boxes {
+			indexed[b.Name] = b
+		}
+		sw := &sweep{s: s, ctx: ctx, infos: infos, indexed: indexed, mark: mark}
+		for _, name := range names {
+			if err := sw.plan(name); err != nil {
+				return nil, false, err
+			}
+		}
+		err = sw.run()
+		if !errors.Is(err, store.ErrOverlap) {
+			return sw, err == nil, err
+		}
+		if try == planTries {
+			for _, name := range names {
+				s.TriggerFolder(name)
+			}
+			return sw, false, nil
+		}
+	}
 }
 
 // sweep is the work of one Sweep.
@@ -296,6 +379,7 @@ type sweep struct {
 	ctx     context.Context
 	infos   []store.FolderInfo
 	indexed map[string]store.Mailbox
+	mark    store.WriteMark // taken before anything was read
 
 	plans  []*folderPlan
 	synced []string
@@ -312,64 +396,20 @@ type folderPlan struct {
 	newUIDs    []uint32
 }
 
-// planTries is how often a folder is read again because a client changed
-// a message while it was being read.
-const planTries = 3
-
-// read reads a folder from the server and then from the index, as they are
-// at one moment.
-//
-// The two cannot be read at once, and a client may change a message in
-// between: on the server, and then in the index, which it writes to at
-// once and does not leave to the next sweep. The index would then be ahead
-// of what was read from the server, and the difference would be taken for
-// a change on the server: a flag just set would be cleared again, and a
-// message just moved would be destroyed, to come back under another id.
-// The server would not be touched, and the next sweep would put the index
-// right, but clients would have been told. So both are read again if a
-// message changed in the index meanwhile. Nothing else writes messages to
-// the index while a sweep reads, since sweeps take turns.
-//
-// It reports false for a folder that is gone, and for one a client changed
-// on every try, which is left for the next sweep.
-func (sw *sweep) read(name string) (*imapread.Contents, *store.Mailbox, map[uint32]store.Indexed, bool, error) {
-	for try := 1; ; try++ {
-		before, err := sw.s.idx.State(sw.ctx, store.TypeEmail)
-		if err != nil {
-			return nil, nil, nil, false, err
-		}
-		contents, err := sw.s.r.Contents(sw.ctx, name)
-		if errors.Is(err, imapread.ErrNoFolder) {
-			return nil, nil, nil, false, nil // gone since it was listed; the next sweep sees that
-		}
-		if err != nil {
-			return nil, nil, nil, false, fmt.Errorf("reading a folder: %w", err)
-		}
-		if sw.s.betweenReads != nil {
-			sw.s.betweenReads(name)
-		}
-		box, uids, err := sw.s.idx.Folder(sw.ctx, name)
-		if err != nil {
-			return nil, nil, nil, false, err
-		}
-		after, err := sw.s.idx.State(sw.ctx, store.TypeEmail)
-		if err != nil {
-			return nil, nil, nil, false, err
-		}
-		if after == before {
-			return contents, box, uids, true, nil
-		}
-		if try == planTries {
-			sw.s.TriggerFolder(name)
-			return nil, nil, nil, false, nil
-		}
-	}
-}
-
 // plan compares one folder's content with the index.
 func (sw *sweep) plan(name string) error {
-	contents, box, uids, ok, err := sw.read(name)
-	if err != nil || !ok {
+	contents, err := sw.s.r.Contents(sw.ctx, name)
+	if errors.Is(err, imapread.ErrNoFolder) {
+		return nil // gone since it was listed; the next sweep sees that
+	}
+	if err != nil {
+		return fmt.Errorf("reading a folder: %w", err)
+	}
+	if sw.s.betweenReads != nil {
+		sw.s.betweenReads(name)
+	}
+	box, uids, err := sw.s.idx.Folder(sw.ctx, name)
+	if err != nil {
 		return err
 	}
 	p := &folderPlan{name: name, contents: contents}
@@ -469,9 +509,12 @@ func (sw *sweep) run() error {
 		}
 	}
 
-	final := &store.Batch{Folders: sw.infos}
+	final := &store.Batch{Folders: sw.infos, Writes: sw.mark}
 	for _, p := range sw.plans {
 		final.Syncs = append(final.Syncs, p.sync)
+	}
+	if sw.s.beforeLast != nil {
+		sw.s.beforeLast()
 	}
 	return sw.s.idx.Apply(sw.ctx, final)
 }

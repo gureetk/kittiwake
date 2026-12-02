@@ -3,6 +3,7 @@ package mailsync
 import (
 	"bytes"
 	"net/mail"
+	"slices"
 	"strings"
 	"time"
 
@@ -144,12 +145,18 @@ func flags(imapFlags []string) (system store.Flags, keywords []string, deleted b
 			deleted = true
 		default:
 			// Other system flags, such as \Recent, have no JMAP keyword.
-			if f != "" && f[0] != '\\' && validKeyword(f) {
-				keywords = append(keywords, strings.ToLower(f))
+			// Neither has a keyword that a JMAP client would take for one,
+			// such as $seen: the index leaves those out.
+			k := strings.ToLower(f)
+			if _, system := store.SystemKeywords[k]; !system && f != "" && f[0] != '\\' && validKeyword(f) {
+				keywords = append(keywords, k)
 			}
 		}
 	}
-	return system, keywords, deleted
+	// The index keeps them sorted and once each; in the server's order,
+	// a message would count as changed at every sync.
+	slices.Sort(keywords)
+	return system, slices.Compact(keywords), deleted
 }
 
 // validKeyword reports whether a keyword can be given to a JMAP client: 1

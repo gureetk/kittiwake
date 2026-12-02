@@ -41,6 +41,13 @@ type Source struct {
 	// needs it.
 	SyncFolders func(ctx context.Context, folders ...string) error
 
+	// ChangeFolders runs change, which changes folders on the server and
+	// then in the index, in turn with the syncs of the index, so that
+	// none of them writes a folder list read before the change. change is
+	// given a function to use in place of SyncFolders, which would wait
+	// for it. Mailbox/set needs it.
+	ChangeFolders func(ctx context.Context, change func(sync func(ctx context.Context, folders ...string) error) error) error
+
 	// Stale is called when the mail server and the index disagree, as when
 	// a message the index has is no longer on the server. It should bring
 	// the index up to date soon. It may be nil.

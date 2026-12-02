@@ -638,3 +638,86 @@ func TestAddedTwiceDuringAMove(t *testing.T) {
 		t.Fatalf("%d messages left in the inbox", n)
 	}
 }
+
+// A message that takes the place of another in the same folder, as a draft
+// saved again by another client does, is a new message, even with the same
+// Message-ID, size and header: a message keeps its UID for as long as it
+// stays in a folder that is not renumbered.
+func TestAReplacedMessageInAFolderIsNew(t *testing.T) {
+	_, a := open(t)
+	draft := newEmail(1, "<draft@example.org>")
+	apply(t, a, &Batch{Folders: inbox(), Syncs: []FolderSync{{Name: "INBOX", UIDValidity: 1, SyncedUID: 1, Added: []NewEmail{draft}}}})
+	old := byUID(t, a, "INBOX")[1].ID
+	if err := a.SetSummary(context.Background(), old, []byte(`{"preview":"old text"}`)); err != nil {
+		t.Fatal(err)
+	}
+
+	again := draft
+	again.UID = 2
+	apply(t, a, &Batch{Syncs: []FolderSync{{Name: "INBOX", UIDValidity: 1, SyncedUID: 2, Vanished: []uint32{1}, Added: []NewEmail{again}}}})
+	now := byUID(t, a, "INBOX")
+	if len(now) != 1 || now[2].ID == "" || now[2].ID == old {
+		t.Fatalf("the inbox holds %v; the message saved again took the old one's id %s", now, old)
+	}
+	if got := emails(t, a, now[2].ID)[now[2].ID]; got.Summary != nil {
+		t.Errorf("the new message has the old one's summary %q", got.Summary)
+	}
+}
+
+// A message that turns up elsewhere is the one that left only if its header
+// is the same: another message with the same Message-ID and size is new,
+// and its header is the one kept.
+func TestAMoveNeedsTheSameHeader(t *testing.T) {
+	_, a := open(t)
+	draft := newEmail(1, "<draft@example.org>")
+	draft.Header = []byte("Message-ID: <draft@example.org>\r\nSubject: First try\r\n")
+	apply(t, a, &Batch{Folders: inbox(), Syncs: []FolderSync{{Name: "INBOX", UIDValidity: 1, SyncedUID: 1, Added: []NewEmail{draft}}}})
+	old := byUID(t, a, "INBOX")[1].ID
+
+	edited := draft
+	edited.UID = 7
+	edited.Header = []byte("Message-ID: <draft@example.org>\r\nSubject: Final try\r\n")
+	apply(t, a, &Batch{Syncs: []FolderSync{
+		{Name: "INBOX", UIDValidity: 1, SyncedUID: 1, Vanished: []uint32{1}},
+		{Name: "Archive", UIDValidity: 1, SyncedUID: 7, Added: []NewEmail{edited}},
+	}})
+	id := byUID(t, a, "Archive")[7].ID
+	if id == old {
+		t.Fatal("a message with another header took over the id of the one that left")
+	}
+	if got := emails(t, a, id)[id]; string(got.Header) != string(edited.Header) {
+		t.Errorf("the index has the header %q", got.Header)
+	}
+	if got := emails(t, a, old); len(got) != 0 {
+		t.Errorf("the message that left is still in the index: %v", got)
+	}
+}
+
+// A batch worked out before a client's change was recorded is refused
+// whole, since it would undo the change; one worked out after is not.
+func TestABatchFromBeforeAClientWriteIsRefused(t *testing.T) {
+	_, a := open(t)
+	ctx := context.Background()
+	apply(t, a, &Batch{Folders: inbox(), Syncs: []FolderSync{{Name: "INBOX", UIDValidity: 1, SyncedUID: 1, Added: []NewEmail{newEmail(1, "<a@x>")}}}})
+	id := byUID(t, a, "INBOX")[1].ID
+
+	planned := a.Writes()
+	if err := a.Record(ctx, &Written{Flags: []WrittenFlags{{ID: id, Flags: FlagSeen}}}); err != nil {
+		t.Fatal(err)
+	}
+	before := state(t, a, TypeEmail)
+	stale := &Batch{Writes: planned, Syncs: []FolderSync{{Name: "INBOX", UIDValidity: 1, SyncedUID: 2,
+		Changed: []FlagChange{{UID: 1}}, Added: []NewEmail{newEmail(2, "<b@x>")}}}}
+	if err := a.Apply(ctx, stale); !errors.Is(err, ErrOverlap) {
+		t.Fatalf("a batch from before the client's change: %v", err)
+	}
+	if got := emails(t, a, id)[id].Flags; got != FlagSeen || state(t, a, TypeEmail) != before || len(byUID(t, a, "INBOX")) != 1 {
+		t.Fatalf("the refused batch was written in part: flags %v", got)
+	}
+
+	stale.Writes = a.Writes()
+	apply(t, a, stale)
+	if got := emails(t, a, id)[id].Flags; got != 0 {
+		t.Errorf("a batch from after the client's change was not written: flags %v", got)
+	}
+}

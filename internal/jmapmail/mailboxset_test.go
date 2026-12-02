@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"github.com/emersion/go-imap/v2"
+
+	"github.com/gureetk/kittiwake/internal/store"
 )
 
 func (f *fixture) mailboxSet(args map[string]any) map[string]any {
@@ -254,5 +256,54 @@ func TestMailboxSetRefuses(t *testing.T) {
 	ro := newFixture(t)
 	if name, out := ro.call("Mailbox/set", map[string]any{}); errorType(name, out) != "accountReadOnly" {
 		t.Errorf("a read-only account: %s %v", name, out)
+	}
+}
+
+// Every change Mailbox/set makes, on the server and in the index, falls in
+// one turn of ChangeFolders, which sweeps of the index wait for.
+func TestMailboxSetTakesItsTurn(t *testing.T) {
+	f := newWritableFixture(t, imap.CapUIDPlus)
+	change := f.src.ChangeFolders
+	var (
+		turns      int
+		sent       []string // the commands the server was sent in the last turn
+		start, end string   // the index's mailbox state as the last turn began and ended
+	)
+	f.src.ChangeFolders = func(ctx context.Context, fn func(func(context.Context, ...string) error) error) error {
+		return change(ctx, func(sync func(context.Context, ...string) error) error {
+			turns++
+			before := len(f.imap.Commands())
+			start, _ = f.idx.State(ctx, store.TypeMailbox)
+			err := fn(sync)
+			end, _ = f.idx.State(ctx, store.TypeMailbox)
+			sent = f.imap.Commands()[before:]
+			return err
+		})
+	}
+	check := func(what, command string, out map[string]any) {
+		t.Helper()
+		if !slices.Contains(sent, command) {
+			t.Errorf("%s: the server was sent %v in the turn, no %s", what, sent, command)
+		}
+		if out["oldState"] != start || out["newState"] != end || start == end || f.mailboxState() != end {
+			t.Errorf("%s: states %v and %v, in the turn %s to %s, now %s", what, out["oldState"], out["newState"], start, end, f.mailboxState())
+		}
+	}
+
+	out := f.mailboxSet(map[string]any{"create": map[string]any{"k": map[string]any{"name": "Receipts"}}})
+	id := createdID(t, out, "k")
+	check("create", "CREATE", out)
+	out = f.mailboxSet(map[string]any{"update": map[string]any{id: map[string]any{"name": "Bills"}}})
+	if asJSON(out["updated"]) != `{"`+id+`":null}` {
+		t.Errorf("rename: %v", out)
+	}
+	check("rename", "RENAME", out)
+	out = f.mailboxSet(map[string]any{"destroy": []string{id}})
+	if asJSON(out["destroyed"]) != `["`+id+`"]` {
+		t.Errorf("destroy: %v", out)
+	}
+	check("destroy", "DELETE", out)
+	if turns != 3 {
+		t.Errorf("%d turns for three calls", turns)
 	}
 }
